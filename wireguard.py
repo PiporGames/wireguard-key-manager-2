@@ -15,6 +15,8 @@ from typing import Iterable, Optional
 from config import AppConfig
 
 
+# Errores y adaptador de comandos del sistema
+
 class WireGuardError(RuntimeError):
     """Error producido por una herramienta del sistema."""
 
@@ -25,6 +27,8 @@ class WireGuardSystem:
     def __init__(self, config: AppConfig):
         """Inicializa el acceso al sistema con la configuracion indicada."""
         self.config = config
+
+    # Ejecucion de procesos y gestion de claves
 
     def _run(self, args: list[str], *, input_text: Optional[str] = None, check: bool = True, timeout: Optional[float] = None) -> subprocess.CompletedProcess[str]:
         """Ejecuta un comando del sistema y controla sus errores."""
@@ -63,6 +67,8 @@ class WireGuardSystem:
     def derive_public_key(self, private_key: str) -> str:
         """Deriva la clave publica de una clave privada."""
         return self._run(["wg", "pubkey"], input_text=private_key).stdout.strip()
+
+    # Archivos de configuracion WireGuard
 
     def config_path(self, interface: str) -> Path:
         """Obtiene la ruta segura de configuracion de una interfaz."""
@@ -132,6 +138,8 @@ class WireGuardSystem:
                     os.unlink(temp_name)
                 except OSError:
                     pass
+
+    # Estado y ciclo de vida de servicios e interfaces
 
     def service_state(self, interface: str) -> tuple[bool, bool]:
         """Consulta si el servicio de una interfaz esta activo y habilitado."""
@@ -248,6 +256,8 @@ class WireGuardSystem:
             return False
         raise WireGuardError(f"No se pudo consultar la interfaz {interface}: {(result.stderr or result.stdout).strip()}")
 
+    # Configuracion de peers en interfaces activas
+
     def peer_allowed_ips(self, interface: str) -> dict[str, set[str]]:
         """Obtiene las direcciones permitidas de cada peer activo."""
         result = self._run(["wg", "show", interface, "allowed-ips"], check=False)
@@ -335,6 +345,8 @@ class WireGuardSystem:
     def save_interface(self, interface: str) -> None:
         """Guarda la configuracion activa de una interfaz."""
         self._run(["wg-quick", "save", interface])
+
+    # Diagnostico y copias de seguridad
 
     def ping_ip(self, ip: str) -> float:
         """Mide la latencia de una IP o devuelve un valor negativo."""

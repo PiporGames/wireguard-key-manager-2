@@ -27,6 +27,8 @@ SESSION_LIFETIME_SECONDS = 12 * 60 * 60
 LOGGER = logging.getLogger("wireguard-keymanager.web")
 
 
+# Servidor HTTP, sesiones y rutas de la API
+
 def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Callable[[str], str], config: AppConfig, port: Optional[int] = None) -> None:
     """Inicia el servidor HTTP; las operaciones del gestor se serializan."""
     if config.web_admin_password == "cambia-esta-contrasena":
@@ -49,6 +51,8 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
         """Atiende las solicitudes HTTP del panel web y de la API."""
 
         server_version = "WireGuardKeyManagerWeb/2.0"
+
+        # Enrutamiento HTTP
 
         def setup(self) -> None:
             """Configura la conexion y su tiempo limite."""
@@ -129,6 +133,8 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                 return
             self.send_error(404)
 
+        # Operaciones de la API
+
         def _api_get(self, path: str, query: str) -> None:
             """Resuelve una consulta GET de la API."""
             try:
@@ -207,6 +213,8 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
             except Exception as exc:
                 self._api_error(exc)
 
+        # Autenticacion y sesiones
+
         def _login(self, api_response: bool) -> None:
             """Valida el acceso y crea una sesion autenticada."""
             if not config.web_admin_password:
@@ -245,6 +253,8 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                 self._json(200, {"status": "ok", "csrf_token": csrf_token}, {"Set-Cookie": cookie})
             else:
                 self._redirect("/", {"Set-Cookie": cookie})
+
+        # Lectura de entradas y traduccion de errores
 
         def _api_error(self, exc: Exception) -> None:
             """Convierte una excepcion en una respuesta de API."""
@@ -354,6 +364,8 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
             secure = "; Secure" if config.web_cookie_secure else ""
             return f"{COOKIE_NAME}=; Max-Age=0; HttpOnly; Path=/; SameSite=Strict{secure}"
 
+        # Construccion de respuestas HTTP
+
         def _html(self, code: int, body: str) -> None:
             """Envia una respuesta HTML."""
             self._send(code, body, "text/html; charset=utf-8")
@@ -423,6 +435,8 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
     finally:
         server.server_close()
 
+
+# Carga y renderizado minimo de recursos web
 
 def _read_asset(path: Path) -> str:
     """Lee un recurso web como texto UTF-8."""

@@ -17,7 +17,8 @@
   </script>
   <script src="/app.js" defer></script>
 </head>
-<body class="admin-page">
+<body>
+  <!-- Cabecera de la aplicacion -->
   <div class="page-shell">
     <header class="topbar">
       <a class="brand" href="/" aria-label="Inicio">
@@ -37,6 +38,7 @@
     </header>
 
     <main>
+      <!-- Resumen general -->
       <section class="hero-row" aria-labelledby="page-title">
         <div>
           <p class="eyebrow">INFRAESTRUCTURA</p>
@@ -64,6 +66,7 @@
         </article>
       </section>
 
+      <!-- Espacio de trabajo de subredes y peers -->
       <section class="dashboard-grid">
         <aside class="panel subnet-panel" aria-labelledby="subnets-title">
           <div class="panel-heading">
@@ -89,21 +92,19 @@
             <div id="subnet-detail" hidden></div>
           </section>
 
-          <section class="panel peers-panel" aria-labelledby="peers-title">
+          <section class="panel" aria-labelledby="peers-title">
             <div class="panel-heading peer-heading">
               <div>
                 <p class="eyebrow">CLIENTES</p>
                 <h2 id="peers-title">Peers</h2>
               </div>
-              <div class="peer-tools">
-                <button id="create-peer" class="button primary compact" type="button" disabled>Nuevo peer</button>
-              </div>
+              <button id="create-peer" class="button primary compact" type="button" disabled>Nuevo peer</button>
             </div>
 
             <div id="peers-loading" class="loading-line" hidden>Cargando peers...</div>
             <div id="peers-empty" class="empty-state large" hidden>
               <strong>No hay peers en esta vista</strong>
-              <span>Crea uno o cambia el filtro de subred.</span>
+              <span>Crea uno para empezar a configurar dispositivos.</span>
             </div>
             <div id="peers-table-wrap" class="table-wrap" hidden>
               <table class="data-table">
@@ -126,6 +127,7 @@
     </main>
   </div>
 
+  <!-- Avisos globales y estado de sesion -->
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
   <section id="session-expired" class="session-overlay" role="alertdialog" aria-modal="true" aria-labelledby="session-title" hidden>
@@ -137,6 +139,7 @@
     </div>
   </section>
 
+  <!-- Formularios y dialogos de operaciones -->
   <dialog id="subnet-dialog" class="modal">
     <form id="subnet-form">
       <div class="modal-heading">
@@ -257,7 +260,7 @@
     </div>
   </dialog>
 
-  <dialog id="ping-dialog" class="modal ping-modal">
+  <dialog id="ping-dialog" class="modal">
     <div class="modal-heading">
       <div>
         <p class="eyebrow">DIAGNOSTICO</p>

@@ -2,6 +2,8 @@
 
 // Inicializa y encapsula la interfaz administrativa de WireGuard.
 (() => {
+  // Estado y arranque de la aplicacion
+
   const csrfToken = window.WG_ADMIN && window.WG_ADMIN.csrfToken;
   const responseTimeouts = new WeakMap();
   const state = {
@@ -19,6 +21,8 @@
   class SessionExpiredError extends Error {}
 
   document.addEventListener("DOMContentLoaded", init);
+
+  // Inicializacion y eventos
 
   // Inicializa las referencias del DOM, los eventos y los datos de la interfaz.
   function init() {
@@ -71,7 +75,6 @@
       "ping-title",
       "ping-results",
       "repeat-ping",
-    // Asocia cada identificador requerido con su elemento del DOM.
     ].forEach((id) => {
       elements[id] = document.getElementById(id);
     });
@@ -138,6 +141,8 @@
     }
   }
 
+  // Carga de datos desde la API
+
   // Recarga secuencialmente las subredes y los peers.
   async function refreshAll(preferredSubnetId) {
     await loadSubnets(preferredSubnetId);
@@ -165,7 +170,7 @@
     elements["create-peer"].disabled = state.subnets.length === 0;
   }
 
-  // Carga los peers del filtro actual y descarta respuestas obsoletas.
+  // Carga la lista completa de peers y descarta respuestas obsoletas.
   async function loadPeers() {
     const requestId = ++state.peerRequest;
     elements["peers-loading"].hidden = false;
@@ -186,6 +191,8 @@
       }
     }
   }
+
+  // Renderizado del panel
 
   // Calcula y muestra las estadisticas generales de las subredes.
   function renderStats() {
@@ -314,6 +321,8 @@
     });
   }
 
+  // Seleccion y acciones de subredes
+
   // Selecciona la subred pulsada y actualiza las vistas relacionadas.
   function handleSubnetSelection(event) {
     const button = event.target.closest("[data-subnet-id]");
@@ -339,6 +348,8 @@
       runBusy(button, () => runPing(subnet.id));
     }
   }
+
+  // Creacion, edicion y borrado de subredes
 
   // Prepara y abre el formulario para crear o editar una subred.
   function openSubnetForm(subnet) {
@@ -458,6 +469,8 @@
       showToast("Subred eliminada.", "success");
     });
   }
+
+  // Gestion y exportacion de peers
 
   // Prepara y abre el formulario para registrar un peer.
   function openPeerForm() {
@@ -608,6 +621,8 @@
     });
   }
 
+  // Diagnostico de conectividad
+
   // Ejecuta y presenta el diagnostico de conectividad de una subred.
   async function runPing(subnetId) {
     const subnet = getSubnet(subnetId);
@@ -665,6 +680,8 @@
     return `<span class="latency ok">${formatted} ms</span>`;
   }
 
+  // Ayudas de datos y formato
+
   // Rellena un selector de subredes y restaura su seleccion.
   function fillSubnetSelect(select, selectedId) {
     const fragment = document.createDocumentFragment();
@@ -700,6 +717,8 @@
     return `${text.slice(0, 8)}...${text.slice(-6)}`;
   }
 
+  // Dialogos y controles ocupados
+
   // Abre un dialogo con soporte para navegadores sin showModal.
   function openDialog(dialog) {
     if (dialog.open) return;
@@ -730,6 +749,8 @@
       if (!state.sessionExpired) control.disabled = wasDisabled;
     }
   }
+
+  // Transporte HTTP y lectura de respuestas
 
   // Realiza una solicitud autenticada con control de tiempo y sesion.
   async function request(path, options = {}) {
@@ -889,6 +910,8 @@
     return filename.replace(/[\\/]/g, "_") || fallback;
   }
 
+  // Sesion, avisos y portapapeles
+
   // Marca la sesion como expirada y muestra el aviso correspondiente.
   function expireSession() {
     if (state.sessionExpired) return;
@@ -938,6 +961,8 @@
     area.remove();
     if (!copied) throw new Error("El navegador no permitio copiar el contenido.");
   }
+
+  // Tema visual y seguridad al generar HTML
 
   // Alterna el tema explicito y conserva la preferencia local.
   function toggleTheme() {

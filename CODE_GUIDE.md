@@ -8,7 +8,8 @@ son necesarias para una herramienta casera.
 
 | Archivo | Responsabilidad |
 |---|---|
-| `keyManager.py` | Casos de uso, CLI, exportaciones, ping y migracion. |
+| `keyManager.py` | Casos de uso, CLI, exportaciones y ping. |
+| `migration.py` | Migracion aislada del formato legacy y su rollback. |
 | `config.py` | Lectura de `.env` y validacion de ajustes globales. |
 | `storage.py` | Lectura, validacion y escritura atomica del JSON. |
 | `wireguard.py` | `wg`, `wg-quick`, systemd, configuraciones y ping. |
@@ -208,11 +209,15 @@ render asociado y el ejemplo correspondiente del README.
 
 ## Migracion
 
-`migrate_legacy_database()` es el unico flujo que interpreta el formato con
+`migration.migrate_legacy_database()` es el unico flujo que interpreta el formato con
 `network_type` y las redes antiguas `10.1.1.0/24` y `10.1.2.0/24`.
 `storage.is_legacy_database()` solo reconoce su estructura para exigir la
 migracion. La red de cada peer se determina por su IP, que es el dato efectivo
 utilizado por WireGuard.
+
+`keyManager.py` conserva una funcion puente y la opcion `--migrate`, pero carga
+`migration.py` solo cuando se solicita esa operacion. La migracion no participa
+en el arranque normal, el servidor web ni la gestion cotidiana.
 
 El resto del programa no debe volver a incorporar esas constantes. Tras la
 migracion, toda operacion resuelve la red mediante `subnet_id`.

@@ -15,6 +15,8 @@ from typing import Optional
 BASE_DIR = Path(__file__).resolve().parent
 
 
+# Lectura y conversion de valores de configuracion
+
 def load_env_file(env_path: Optional[Path] = None) -> None:
     """Carga un archivo .env sencillo sin sobrescribir el entorno existente."""
     path = env_path or BASE_DIR / ".env"
@@ -125,6 +127,8 @@ def _validate_optional_dns(value: str) -> str:
         raise ValueError("WG_DEFAULT_DNS debe ser una direccion IPv4")
     return str(address)
 
+
+# Modelo y ensamblado de la configuracion final
 
 @dataclass(frozen=True)
 class AppConfig:

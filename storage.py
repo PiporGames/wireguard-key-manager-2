@@ -18,6 +18,8 @@ from typing import Any, Optional
 CURRENT_VERSION = 2
 
 
+# Errores y estructura base de la persistencia
+
 class StorageError(RuntimeError):
     """Error al leer, validar o escribir la base de datos."""
 
@@ -30,6 +32,8 @@ def empty_database() -> dict[str, Any]:
     """Crea una base de datos vacia con la version actual."""
     return {"version": CURRENT_VERSION, "subnets": [], "keys": []}
 
+
+# Lectura, escritura atomica y copias de seguridad
 
 class JsonStorage:
     """Lee y guarda la base con reemplazo atomico."""
@@ -111,6 +115,8 @@ def _restrict_permissions(path: Path) -> None:
         # Algunas unidades compartidas no implementan permisos POSIX.
         pass
 
+
+# Validacion completa del esquema actual
 
 def validate_database(data: dict[str, Any]) -> None:
     """Valida la estructura y coherencia de la base de datos."""
@@ -285,6 +291,8 @@ def validate_database(data: dict[str, Any]) -> None:
         used_ips.add(str(peer_ip))
 
 
+# Validadores de valores almacenados
+
 def _is_wireguard_key(value: Any) -> bool:
     """Comprueba si un valor representa una clave WireGuard valida."""
     if not isinstance(value, str):
@@ -309,6 +317,8 @@ def _is_endpoint_host(value: Any) -> bool:
     return address.version == 4
 
 
+# Deteccion del formato antiguo y busquedas de entidades
+
 def is_legacy_database(data: dict[str, Any]) -> bool:
     """Reconoce exclusivamente la estructura conocida anterior a version 2."""
     if set(data) != {"keys"} or not isinstance(data.get("keys"), list):
@@ -326,8 +336,6 @@ def is_legacy_database(data: dict[str, Any]) -> bool:
         if not isinstance(peer, dict):
             return False
         if not required_fields.issubset(peer) or not set(peer).issubset(allowed_fields):
-            return False
-        if "subnet_id" in peer:
             return False
     return True
 
