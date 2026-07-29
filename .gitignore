@@ -1,3 +1,14 @@
-/keys_database.json
+/keys_database.json*
+*keys_database*.json*
+/.env
+/.env.*
+!/.env.example
 /privatekey
 /publickey
+*.conf
+*.backup
+/__pycache__/
+**/__pycache__/
+*.py[cod]
+/.venv/
+/venv/

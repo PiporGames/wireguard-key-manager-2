@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Acceso | __APP_NAME__</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="login-page">
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="login-title">
+      <div class="brand-mark" aria-hidden="true">
+        <span></span><span></span><span></span>
+      </div>
+      <p class="eyebrow">WIREGUARD CONTROL</p>
+      <h1 id="login-title">__APP_NAME__</h1>
+      <p class="login-copy">Acceso restringido al panel de administracion.</p>
+
+      <form class="login-form" method="post" action="/login">
+        <label for="password">Contrasena</label>
+        <input
+          id="password"
+          name="password"
+          type="password"
+          autocomplete="current-password"
+          required
+          autofocus
+        >
+        <button class="button primary wide" type="submit">Entrar al panel</button>
+      </form>
+      <p class="login-note">La sesion se almacena solo en este navegador.</p>
+    </section>
+  </main>
+</body>
+</html>

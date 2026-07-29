@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>__APP_NAME__</title>
+  <link rel="stylesheet" href="/style.css">
+  <script>
+    window.WG_ADMIN = Object.freeze({ csrfToken: __CSRF_TOKEN__ });
+    try {
+      var savedTheme = localStorage.getItem("wg-admin-theme");
+      if (savedTheme === "light" || savedTheme === "dark") {
+        document.documentElement.dataset.theme = savedTheme;
+      }
+    } catch (error) {}
+  </script>
+  <script src="/app.js" defer></script>
+</head>
+<body class="admin-page">
+  <div class="page-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Inicio">
+        <span class="brand-mark small" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </span>
+        <span>
+          <span class="eyebrow">WIREGUARD CONTROL</span>
+          <strong>__APP_NAME__</strong>
+        </span>
+      </a>
+      <div class="top-actions">
+        <span class="connection-state"><i></i> Panel conectado</span>
+        <button id="theme-toggle" class="button quiet compact" type="button">Tema</button>
+        <a class="button quiet compact" href="/logout">Cerrar sesion</a>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero-row" aria-labelledby="page-title">
+        <div>
+          <p class="eyebrow">INFRAESTRUCTURA</p>
+          <h1 id="page-title">Redes y dispositivos</h1>
+          <p>Administra interfaces, accesos y perfiles desde un unico lugar.</p>
+        </div>
+        <button id="refresh-all" class="button secondary" type="button">Actualizar datos</button>
+      </section>
+
+      <section class="stats" aria-label="Resumen">
+        <article class="stat-card">
+          <span>Subredes</span>
+          <strong id="stat-subnets">0</strong>
+          <small id="stat-active">0 activas</small>
+        </article>
+        <article class="stat-card">
+          <span>Peers</span>
+          <strong id="stat-peers">0</strong>
+          <small>registrados</small>
+        </article>
+        <article class="stat-card accent-stat">
+          <span>Estado</span>
+          <strong id="stat-health">--</strong>
+          <small>interfaces WireGuard</small>
+        </article>
+      </section>
+
+      <section class="dashboard-grid">
+        <aside class="panel subnet-panel" aria-labelledby="subnets-title">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">INTERFACES</p>
+              <h2 id="subnets-title">Subredes</h2>
+            </div>
+            <button id="create-subnet" class="button primary compact" type="button">Nueva</button>
+          </div>
+          <div id="subnet-list" class="subnet-list" aria-live="polite"></div>
+          <div id="subnet-list-empty" class="empty-state" hidden>
+            <strong>No hay subredes</strong>
+            <span>Crea la primera para empezar a registrar peers.</span>
+          </div>
+        </aside>
+
+        <div class="workspace">
+          <section class="panel detail-panel" aria-labelledby="detail-title">
+            <div id="subnet-detail-empty" class="empty-state large">
+              <strong id="detail-title">Selecciona una subred</strong>
+              <span>Sus datos y acciones apareceran aqui.</span>
+            </div>
+            <div id="subnet-detail" hidden></div>
+          </section>
+
+          <section class="panel peers-panel" aria-labelledby="peers-title">
+            <div class="panel-heading peer-heading">
+              <div>
+                <p class="eyebrow">CLIENTES</p>
+                <h2 id="peers-title">Peers</h2>
+              </div>
+              <div class="peer-tools">
+                <button id="create-peer" class="button primary compact" type="button" disabled>Nuevo peer</button>
+              </div>
+            </div>
+
+            <div id="peers-loading" class="loading-line" hidden>Cargando peers...</div>
+            <div id="peers-empty" class="empty-state large" hidden>
+              <strong>No hay peers en esta vista</strong>
+              <span>Crea uno o cambia el filtro de subred.</span>
+            </div>
+            <div id="peers-table-wrap" class="table-wrap" hidden>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Nombre</th>
+                    <th>Subred</th>
+                    <th>IP WireGuard</th>
+                    <th>IP local</th>
+                    <th>Clave publica</th>
+                    <th class="actions-column">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody id="peers-body"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <section id="session-expired" class="session-overlay" role="alertdialog" aria-modal="true" aria-labelledby="session-title" hidden>
+    <div class="session-card">
+      <p class="eyebrow">SESION FINALIZADA</p>
+      <h2 id="session-title">Vuelve a identificarte</h2>
+      <p>La sesion ha expirado. No se ha realizado ninguna otra operacion.</p>
+      <a class="button primary wide" href="/">Ir al acceso</a>
+    </div>
+  </section>
+
+  <dialog id="subnet-dialog" class="modal">
+    <form id="subnet-form">
+      <div class="modal-heading">
+        <div>
+          <p id="subnet-dialog-kicker" class="eyebrow">NUEVA INTERFAZ</p>
+          <h2 id="subnet-dialog-title">Crear subred</h2>
+        </div>
+        <button class="icon-button" type="button" data-close-dialog="subnet-dialog" aria-label="Cerrar">x</button>
+      </div>
+      <input id="subnet-id" type="hidden">
+      <div class="form-grid">
+        <div class="field full">
+          <label for="subnet-name">Nombre visible</label>
+          <input id="subnet-name" maxlength="__MAX_NAME_LENGTH__" placeholder="Casa" required>
+        </div>
+        <div class="field full">
+          <label for="subnet-cidr">CIDR IPv4</label>
+          <input id="subnet-cidr" inputmode="decimal" placeholder="10.20.0.0/24" required>
+          <small id="cidr-help">La primera IP util se reserva para el servidor.</small>
+        </div>
+        <div class="field">
+          <label for="subnet-endpoint">Host publico</label>
+          <input id="subnet-endpoint" placeholder="Valor por defecto de .env">
+          <small>Sin protocolo ni puerto; puede dejarse vacio para usar el valor global.</small>
+        </div>
+        <div class="field">
+          <label for="subnet-dns">DNS IPv4</label>
+          <input id="subnet-dns" inputmode="decimal" placeholder="Primera IP de la subred">
+        </div>
+        <fieldset class="field full fieldset">
+          <legend>Subredes permitidas</legend>
+          <p class="field-hint">La propia subred se incluye siempre.</p>
+          <div id="allowed-subnets" class="check-grid"></div>
+        </fieldset>
+        <div class="field full">
+          <label for="subnet-extra-ips">CIDRs adicionales</label>
+          <textarea id="subnet-extra-ips" rows="3" placeholder="192.168.1.0/24&#10;172.16.0.0/16"></textarea>
+          <small>Uno por linea o separados por comas.</small>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="button secondary" type="button" data-close-dialog="subnet-dialog">Cancelar</button>
+        <button id="save-subnet" class="button primary" type="submit">Crear subred</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="peer-dialog" class="modal narrow">
+    <form id="peer-form">
+      <div class="modal-heading">
+        <div>
+          <p class="eyebrow">NUEVO CLIENTE</p>
+          <h2>Crear peer</h2>
+        </div>
+        <button class="icon-button" type="button" data-close-dialog="peer-dialog" aria-label="Cerrar">x</button>
+      </div>
+      <div class="form-stack">
+        <div class="field">
+          <label for="peer-name">Nombre</label>
+          <input id="peer-name" maxlength="__MAX_NAME_LENGTH__" pattern="[A-Za-z0-9_-]+" placeholder="portatil-ana" required>
+          <small>Letras, numeros, guion y guion bajo.</small>
+        </div>
+        <div class="field">
+          <label for="peer-subnet">Subred</label>
+          <select id="peer-subnet" required></select>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="button secondary" type="button" data-close-dialog="peer-dialog">Cancelar</button>
+        <button class="button primary" type="submit">Crear peer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="move-dialog" class="modal narrow">
+    <form id="move-form">
+      <div class="modal-heading">
+        <div>
+          <p class="eyebrow">REASIGNAR</p>
+          <h2>Mover peer</h2>
+        </div>
+        <button class="icon-button" type="button" data-close-dialog="move-dialog" aria-label="Cerrar">x</button>
+      </div>
+      <div class="form-stack">
+        <div class="field">
+          <label for="move-name">Peer</label>
+          <input id="move-name" readonly>
+        </div>
+        <div class="field">
+          <label for="move-subnet">Subred de destino</label>
+          <select id="move-subnet" required></select>
+        </div>
+        <div class="field">
+          <label for="move-ip">Nueva IP (opcional)</label>
+          <input id="move-ip" inputmode="decimal" placeholder="Asignacion automatica">
+          <small>Si se deja vacia, se conserva o asigna la siguiente libre.</small>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="button secondary" type="button" data-close-dialog="move-dialog">Cancelar</button>
+        <button class="button primary" type="submit">Aplicar cambio</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="config-dialog" class="modal config-modal">
+    <div class="modal-heading">
+      <div>
+        <p class="eyebrow">PERFIL CLIENTE</p>
+        <h2 id="config-title">Configuracion</h2>
+      </div>
+      <button class="icon-button" type="button" data-close-dialog="config-dialog" aria-label="Cerrar">x</button>
+    </div>
+    <pre id="config-output" tabindex="0"></pre>
+    <div class="modal-actions">
+      <button class="button secondary" type="button" data-close-dialog="config-dialog">Cerrar</button>
+      <button id="copy-config" class="button primary" type="button">Copiar configuracion</button>
+    </div>
+  </dialog>
+
+  <dialog id="ping-dialog" class="modal ping-modal">
+    <div class="modal-heading">
+      <div>
+        <p class="eyebrow">DIAGNOSTICO</p>
+        <h2 id="ping-title">Ping de subred</h2>
+      </div>
+      <button class="icon-button" type="button" data-close-dialog="ping-dialog" aria-label="Cerrar">x</button>
+    </div>
+    <div id="ping-results"></div>
+    <div class="modal-actions">
+      <button class="button secondary" type="button" data-close-dialog="ping-dialog">Cerrar</button>
+      <button id="repeat-ping" class="button primary" type="button">Repetir ping</button>
+    </div>
+  </dialog>
+
+  <noscript>
+    <div class="noscript">Este panel necesita JavaScript para comunicarse con la API.</div>
+  </noscript>
+</body>
+</html>

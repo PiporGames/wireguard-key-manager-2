@@ -1,765 +1,1173 @@
 #!/usr/bin/env python3
-"""
-WireGuard Key Manager
-"""
-import os
-import sys
+"""Gestor casero de subredes y peers WireGuard."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
 import json
-import subprocess
+import os
 import re
+import sys
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from ipaddress import IPv4Address, IPv4Network, ip_address, ip_interface, ip_network
 from pathlib import Path
-from typing import Optional, List, Dict
-import concurrent.futures
+from typing import Any, Iterable, Optional
 
-# Configuración de la aplicación
-KEYS_DB_FILE = "keys_database.json"
-SERVER_PUBLIC_KEY_FILE = "publickey"
-# Configuración de WireGuard
-ENDPOINT = "example.com:51820"
-PRIVATE_NETWORK = "10.1.1.0/24, 10.1.2.0/24"
-DNS_SERVER = "10.1.1.1"
-PING_TIMEOUT = 0.5  # Timeout de ping en segundos (500ms)
-
-# Constantes de validación
-MAX_NAME_LENGTH = 64
-VALID_NAME_PATTERN = re.compile(r'^[a-zA-Z0-9_-]+$')
-VALID_IP_PATTERN = re.compile(r'^10\.1\.[12]\.([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$')
+from config import AppConfig, load_config
+from storage import (
+    JsonStorage,
+    LegacyDatabaseError,
+    StorageError,
+    find_peer,
+    find_subnet,
+    is_legacy_database,
+    validate_database,
+)
+from wireguard import WireGuardError, WireGuardSystem
 
 
+FORBIDDEN_NAMES = {
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    "com1",
+    "com2",
+    "com3",
+    "com4",
+    "lpt1",
+    "lpt2",
+    "lpt3",
+    "server",
+    "localhost",
+}
 
-### VALIDACIÓN Y SANITIZACIÓN ###
 
-def sanitize_name(name: str) -> str:
-    """Sanitiza y valida el nombre de una llave."""
-    if not name or not isinstance(name, str):
-        raise ValueError("El nombre no puede estar vacío")
-    
-    # Eliminar espacios en blanco al inicio y final
-    name = name.strip()
-    
-    # Verificar longitud
-    if len(name) == 0:
-        raise ValueError("El nombre no puede estar vacío")
-    
-    if len(name) > MAX_NAME_LENGTH:
-        raise ValueError(f"El nombre no puede exceder {MAX_NAME_LENGTH} caracteres")
-    
-    # Verificar caracteres permitidos (solo alfanuméricos, guiones y guiones bajos)
-    if not VALID_NAME_PATTERN.match(name):
-        raise ValueError("El nombre solo puede contener letras, números, guiones (-) y guiones bajos (_)")
-    
-    # Prevenir nombres especiales de sistema
-    forbidden_names = ['con', 'prn', 'aux', 'nul', 'com1', 'com2', 'com3', 'com4', 
-                      'lpt1', 'lpt2', 'lpt3', '.', '..', 'wg0', 'server', 'localhost']
-    if name.lower() in forbidden_names:
-        raise ValueError(f"El nombre '{name}' está reservado y no puede usarse")
-    
-    return name
+def sanitize_peer_name(name: str, max_length: int = 64) -> str:
+    """Valida un nombre que se utilizara en API, CLI y exportaciones."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("El nombre del peer no puede estar vacio")
+    cleaned = name.strip()
+    if len(cleaned) > max_length:
+        raise ValueError(f"El nombre no puede exceder {max_length} caracteres")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", cleaned):
+        raise ValueError("El nombre solo puede contener letras, numeros, - y _")
+    if cleaned.casefold() in FORBIDDEN_NAMES:
+        raise ValueError(f"El nombre '{cleaned}' esta reservado")
+    return cleaned
 
-def validate_ip(ip: str) -> str:
-    """Valida y sanitiza una dirección IP."""
-    if not ip or not isinstance(ip, str):
-        raise ValueError("La IP no puede estar vacía")
-    
-    # Eliminar espacios
-    ip = ip.strip()
-    
-    # Validar formato usando regex estricto
-    if not VALID_IP_PATTERN.match(ip):
-        raise ValueError("La IP debe estar en el rango 10.1.1.1-254 (red privada) o 10.1.2.1-254 (usuarios)")
-    
-    # Verificar que no sea IP reservada
-    parts = ip.split('.')
-    last_octet = int(parts[3])
-    
-    if last_octet == 0:
-        raise ValueError("La IP no puede terminar en .0 (dirección de red)")
-    
-    if last_octet == 255:
-        raise ValueError("La IP no puede terminar en .255 (dirección de broadcast)")
-    
-    return ip
 
-def validate_network_type(network_type: int) -> int:
-    """Valida el tipo de red."""
-    if not isinstance(network_type, int):
-        raise ValueError("El tipo de red debe ser un número entero")
-    
-    if network_type not in [0, 1]:
-        raise ValueError("El tipo de red debe ser 0 (red privada) o 1 (usuarios)")
-    
-    return network_type
+def normalize_peer_lookup(name: str) -> str:
+    """Normaliza un nombre persistido sin reaplicar el limite configurable."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("El nombre del peer no puede estar vacio")
+    cleaned = name.strip()
+    if len(cleaned) > 255 or not re.fullmatch(r"[A-Za-z0-9_-]+", cleaned):
+        raise ValueError("El nombre del peer no es valido")
+    return cleaned
+
+
+def sanitize_subnet_name(name: str, max_length: int = 64) -> str:
+    """Valida y normaliza el nombre visible de una subred."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("El nombre de la subred no puede estar vacio")
+    cleaned = " ".join(name.strip().split())
+    if len(cleaned) > max_length:
+        raise ValueError(f"El nombre no puede exceder {max_length} caracteres")
+    if not re.fullmatch(r"[A-Za-z0-9 _-]+", cleaned):
+        raise ValueError("El nombre de subred solo puede contener letras, numeros, espacios, - y _")
+    return cleaned
+
+
+def slugify(value: str) -> str:
+    """Genera un identificador ASCII apto para una subred."""
+    ascii_value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_value.casefold()).strip("-")
+    if not slug:
+        raise ValueError("No se pudo generar un identificador para la subred")
+    return slug
+
 
 def safe_filename(name: str) -> str:
-    """Genera un nombre de archivo seguro previene path traversal."""
-    # El nombre ya fue sanitizado, solo necesitamos el basename para prevenir path traversal
-    return os.path.basename(name) + ".conf"
+    """Genera un nombre seguro para un archivo de configuracion."""
+    return f"{Path(name).name}.conf"
 
 
+def _validate_endpoint_host(value: str) -> str:
+    """Valida un dominio o una direccion IPv4 para el endpoint."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("El host publico no puede estar vacio")
+    host = value.strip()
+    if "://" in host or ":" in host:
+        raise ValueError("Indique solo el dominio o IP del endpoint, sin protocolo ni puerto")
+    try:
+        address = ip_address(host)
+    except ValueError:
+        if re.fullmatch(r"[0-9.]+", host):
+            raise ValueError("El endpoint no es una direccion IPv4 valida")
+        if len(host) > 253 or any(not label or len(label) > 63 or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label) for label in host.split(".")):
+            raise ValueError("El endpoint no es un dominio valido")
+    else:
+        if address.version != 4:
+            raise ValueError("El endpoint debe ser un dominio o direccion IPv4")
+    return host
 
-### APLICACIÓN PRINCIPAL ###
+
+def _validate_ipv4(value: str, label: str) -> str:
+    """Valida y normaliza una direccion IPv4."""
+    try:
+        address = ip_address(str(value).strip())
+    except ValueError as exc:
+        raise ValueError(f"{label} debe ser una direccion IPv4 valida") from exc
+    if address.version != 4:
+        raise ValueError(f"{label} debe ser una direccion IPv4")
+    return str(address)
+
+
+def _as_string_list(value: Any) -> list[str]:
+    """Convierte un valor admitido en una lista de textos."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return [item.strip() for item in value if item.strip()]
+    raise ValueError("Se esperaba una lista de textos")
+
+
+def _raise_if_rollback_failed(original_error: BaseException, rollback_errors: Iterable[BaseException]) -> None:
+    """Informa un fallo original cuando su rollback tambien falla."""
+    errors = [str(error) for error in rollback_errors]
+    if errors:
+        raise RuntimeError(f"{original_error}; rollback incompleto: {'; '.join(errors)}") from original_error
+
 
 class WireGuardKeyManager:
-    
-    # Métodos privados
-    def __init__(self, db_path: str = None):
-        """Inicializa el gestor de llaves"""
-        if db_path is None:
-            # Usar el directorio donde está el script
-            script_dir = Path(__file__).parent
-            self.db_path = script_dir / KEYS_DB_FILE
-            self.server_pubkey_path = script_dir / SERVER_PUBLIC_KEY_FILE
-        else:
-            self.db_path = Path(db_path)
-            self.server_pubkey_path = Path(db_path).parent / SERVER_PUBLIC_KEY_FILE
-        
-        self.keys_db = self._load_database()
-    
-    def _load_database(self) -> Dict:
-        """Carga la base de datos de llaves"""
-        if self.db_path.exists():
-            with open(self.db_path, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        return {"keys": []}
-    
-    def _save_database(self):
-        """Guarda la base de datos de llaves"""
-        with open(self.db_path, 'w', encoding='utf-8') as f:
-            json.dump(self.keys_db, f, indent=2, ensure_ascii=False)
-    
-    def _get_server_public_key(self) -> str:
-        """Obtiene la llave pública del servidor"""
-        if self.server_pubkey_path.exists():
-            with open(self.server_pubkey_path, 'r') as f:
-                return f.read().strip()
-        return ""
-    
-    def _generate_keypair(self) -> tuple[str, str]:
-        """Genera un par de llaves WireGuard (privada, pública)"""
-        try:
-            # Generar llave privada
-            private_key = subprocess.check_output(
-                ["wg", "genkey"],
-                universal_newlines=True
-            ).strip()
-            
-            # Generar llave pública desde la privada
-            public_key = subprocess.check_output(
-                ["wg", "pubkey"],
-                input=private_key,
-                universal_newlines=True
-            ).strip()
-            
-            return private_key, public_key
-        except subprocess.CalledProcessError as e:
-            raise Exception(f"Error generando llaves: {e}")
-        except FileNotFoundError:
-            raise Exception("WireGuard no está instalado o 'wg' no está en el PATH")
-    
-    def _get_next_available_ip(self, network_type: int) -> str:
-        """Obtiene la siguiente IP disponible según el tipo de red
-        network_type: 0 = red privada (10.1.1.X), 1 = usuarios (10.1.2.X)
-        """
-        # Validar tipo de red
-        network_type = validate_network_type(network_type)
-        
-        # Obtener IPs ya usadas
-        used_ips = set()
-        for key_entry in self.keys_db["keys"]:
-            ip = key_entry["ip"].split("/")[0]  # Remover /24
-            used_ips.add(ip)
-        
-        # Definir el rango según el tipo de red
-        if network_type == 0:
-            # Red privada: 10.1.1.2 - 10.1.1.254
-            network_prefix = "10.1.1"
-            start_ip = 2
-        else:
-            # Usuarios: 10.1.2.1 - 10.1.2.254
-            network_prefix = "10.1.2"
-            start_ip = 1
-        
-        # Buscar IP disponible en el rango
-        for i in range(start_ip, 255):
-            ip = f"{network_prefix}.{i}"
-            if ip not in used_ips:
-                return ip
-        
-        raise Exception(f"No hay IPs disponibles en la red")
-    
-    def _add_peer_to_wireguard(self, public_key: str, ip: str):
-        """Añade el peer a la configuración de WireGuard."""
-        try:
-            # Asegurar que la interfaz esté arriba
-            subprocess.run(
-                ["wg-quick", "up", "wg0"],
-                check=False,
-                capture_output=True
-            )
-            
-            # Añadir peer usando wg set (interfaz debe estar UP)
-            subprocess.run(
-                ["wg", "set", "wg0", "peer", public_key, "allowed-ips", f"{ip}/32"],
-                check=True,
-                capture_output=True,
-                text=True
-            )
-            
-            # Guardar configuración actual al archivo .conf para persistencia
-            subprocess.run(
-                ["wg-quick", "save", "wg0"],
-                check=True,
-                capture_output=True,
-                text=True
-            )
-            
-            # Reiniciar servicio de Wireguard
-            subprocess.run(
-                ["systemctl", "restart", "wg-quick@wg0"],
-                check=True,
-                capture_output=True,
-                text=True
-            )
-            
-        except subprocess.CalledProcessError as e:
-            error_msg = e.stderr.strip() if e.stderr else str(e)
-            raise Exception(f"No se pudo registrar en WireGuard: {error_msg}")
-        except FileNotFoundError:
-            raise Exception("WireGuard no está instalado o 'wg' no está en el PATH")
-    
-    def _remove_peer_from_wireguard(self, public_key: str):
-        """Elimina el peer de la configuración de WireGuard."""
-        try:
-            # Asegurar que la interfaz esté arriba
-            subprocess.run(
-                ["wg-quick", "up", "wg0"],
-                check=False,
-                capture_output=True)
-            
-            # Eliminar peer (interfaz debe estar UP)
-            subprocess.run(
-                ["wg", "set", "wg0", "peer", public_key, "remove"],
-                check=True,
-                capture_output=True,
-                text=True
-            )
-            
-            # Guardar configuración persistente
-            subprocess.run(
-                ["wg-quick", "save", "wg0"],
-                check=True,
-                capture_output=True,
-                text=True
-            )
-            
-            # Reiniciar servicio de Wireguard
-            subprocess.run(
-                ["systemctl", "restart", "wg-quick@wg0"],
-                check=True,
-                capture_output=True,
-                text=True
-            )
-            
-        except subprocess.CalledProcessError as e:
-            error_msg = e.stderr.strip() if e.stderr else str(e)
-            raise Exception(f"No se pudo eliminar de WireGuard: {error_msg}")
-        except FileNotFoundError:
-            raise Exception("WireGuard no está instalado o 'wg' no está en el PATH")
-    
-    def _generate_config_file(self, key_entry: Dict) -> str:
-        """Genera el contenido del archivo de configuración."""
-        server_pubkey = self._get_server_public_key()
-        
-        return f"""[Interface]
-PrivateKey = {key_entry['private_key']}
-Address = {key_entry['ip']}
-DNS = {DNS_SERVER}
+    """Coordina subredes, peers, persistencia y comandos WireGuard."""
 
-[Peer]
-PublicKey = {server_pubkey}
-AllowedIPs = {PRIVATE_NETWORK}
-Endpoint = {ENDPOINT}
-"""    
-    
+    def __init__(self, config: Optional[AppConfig] = None, storage: Optional[JsonStorage] = None, system: Optional[WireGuardSystem] = None):
+        """Inicializa el gestor y carga los datos persistidos."""
+        self.config = config or load_config()
+        self.storage = storage or JsonStorage(self.config.db_path)
+        self.system = system or WireGuardSystem(self.config)
+        self.data = self.storage.load()
 
-    # Métodos públicos
-    def create_key(self, name: str, network_type: int = 1) -> Dict:
-        """Crea una nueva llave de WireGuard."""
-        # Sanitizar y validar inputs
-        name = sanitize_name(name)
-        network_type = validate_network_type(network_type)
-        # Verificar que el nombre no exista
-        for key_entry in self.keys_db["keys"]:
-            if key_entry["name"] == name:
-                raise Exception(f"Ya existe una llave con el nombre '{name}'")
-        
-        # Generar par de llaves
-        private_key, public_key = self._generate_keypair()
-        
-        # Obtener siguiente IP disponible según el tipo de red
-        ip = self._get_next_available_ip(network_type)
-        
-        # Crear entrada
-        key_entry = {
+    # Subredes
+
+    def list_subnets(self, include_status: bool = True) -> list[dict[str, Any]]:
+        """Lista las subredes con sus peers y estado opcional."""
+        result = copy.deepcopy(self.data["subnets"])
+        peer_counts: dict[str, int] = {}
+        for peer in self.data["keys"]:
+            peer_counts[peer["subnet_id"]] = peer_counts.get(peer["subnet_id"], 0) + 1
+        for subnet in result:
+            subnet["peer_count"] = peer_counts.get(subnet["id"], 0)
+            if include_status:
+                subnet["active"] = self.system.interface_is_active(subnet["interface"])
+        return result
+
+    def create_subnet(self, name: str, cidr: str, endpoint_host: str = "", dns: str = "", allowed_subnet_ids: Any = None, extra_allowed_ips: Any = None) -> dict[str, Any]:
+        """Crea y persiste una subred con su interfaz WireGuard."""
+        name = sanitize_subnet_name(name, self.config.max_name_length)
+        subnet_id = self._unique_subnet_id(slugify(name))
+        if any(subnet["name"].casefold() == name.casefold() for subnet in self.data["subnets"]):
+            raise FileExistsError(f"Ya existe una subred llamada '{name}'")
+
+        network = self._validate_new_network(cidr)
+        server_ip = str(next(network.hosts()))
+        endpoint_host = _validate_endpoint_host(endpoint_host or self.config.default_endpoint_host)
+        dns = _validate_ipv4(dns or self.config.default_dns or server_ip, "DNS")
+        interface, listen_port = self._next_interface_and_port()
+        allowed_ids = self._validate_allowed_subnets(allowed_subnet_ids, subnet_id)
+        extra_networks = self._validate_extra_allowed_ips(extra_allowed_ips)
+        private_key, public_key = self.system.generate_keypair()
+
+        subnet = {
+            "id": subnet_id,
+            "name": name,
+            "cidr": str(network),
+            "server_ip": server_ip,
+            "interface": interface,
+            "listen_port": listen_port,
+            "endpoint_host": endpoint_host,
+            "dns": dns,
+            "server_public_key": public_key,
+            "allowed_subnet_ids": allowed_ids,
+            "extra_allowed_ips": extra_networks,
+        }
+
+        self.system.create_interface(interface, server_ip, str(network), listen_port, private_key)
+        self.data["subnets"].append(subnet)
+        try:
+            self.storage.save(self.data)
+        except BaseException as exc:
+            self.data["subnets"].remove(subnet)
+            rollback_errors = []
+            try:
+                self.system.delete_interface(interface)
+            except BaseException as rollback_exc:
+                rollback_errors.append(rollback_exc)
+            _raise_if_rollback_failed(exc, rollback_errors)
+            raise
+        return self._subnet_result(subnet)
+
+    def update_subnet(self, subnet_id: str, *, name: Optional[str] = None, endpoint_host: Optional[str] = None, dns: Optional[str] = None, allowed_subnet_ids: Any = None, extra_allowed_ips: Any = None) -> dict[str, Any]:
+        """Actualiza los campos configurables de una subred."""
+        subnet = find_subnet(self.data, subnet_id)
+        old_value = copy.deepcopy(subnet)
+        profile_fields_changed = False
+
+        if name is not None:
+            clean_name = sanitize_subnet_name(name, self.config.max_name_length)
+            if any(item["id"] != subnet_id and item["name"].casefold() == clean_name.casefold() for item in self.data["subnets"]):
+                raise FileExistsError(f"Ya existe una subred llamada '{clean_name}'")
+            subnet["name"] = clean_name
+        if endpoint_host is not None:
+            normalized_endpoint = _validate_endpoint_host(endpoint_host or self.config.default_endpoint_host)
+            profile_fields_changed |= normalized_endpoint != subnet["endpoint_host"]
+            subnet["endpoint_host"] = normalized_endpoint
+        if dns is not None:
+            normalized_dns = _validate_ipv4(dns or self.config.default_dns or subnet["server_ip"], "DNS")
+            profile_fields_changed |= normalized_dns != subnet["dns"]
+            subnet["dns"] = normalized_dns
+        if allowed_subnet_ids is not None:
+            normalized_allowed = self._validate_allowed_subnets(allowed_subnet_ids, subnet_id)
+            profile_fields_changed |= normalized_allowed != subnet["allowed_subnet_ids"]
+            subnet["allowed_subnet_ids"] = normalized_allowed
+        if extra_allowed_ips is not None:
+            normalized_extras = self._validate_extra_allowed_ips(extra_allowed_ips)
+            profile_fields_changed |= normalized_extras != subnet["extra_allowed_ips"]
+            subnet["extra_allowed_ips"] = normalized_extras
+
+        try:
+            self.storage.save(self.data)
+        except Exception:
+            subnet.clear()
+            subnet.update(old_value)
+            raise
+
+        result = self._subnet_result(subnet)
+        result["profiles_require_reexport"] = sum(peer["subnet_id"] == subnet_id for peer in self.data["keys"]) if profile_fields_changed else 0
+        return result
+
+    def delete_subnet(self, subnet_id: str) -> None:
+        """Elimina una subred vacia y su interfaz WireGuard."""
+        subnet = find_subnet(self.data, subnet_id)
+        if any(peer["subnet_id"] == subnet_id for peer in self.data["keys"]):
+            raise ValueError("La subred contiene peers; muevalos o eliminelos primero")
+        references = [item["name"] for item in self.data["subnets"] if item["id"] != subnet_id and subnet_id in item["allowed_subnet_ids"]]
+        if references:
+            raise ValueError("La subred esta permitida por: " + ", ".join(sorted(references)))
+
+        config_content = self.system.read_config(subnet["interface"])
+        if config_content is None:
+            raise WireGuardError(f"Falta la configuracion de {subnet['interface']}; no se eliminara la subred")
+        service_state = self.system.service_state(subnet["interface"])
+        self.system.delete_interface(subnet["interface"])
+        self.data["subnets"].remove(subnet)
+        try:
+            self.storage.save(self.data)
+        except BaseException as exc:
+            self.data["subnets"].append(subnet)
+            rollback_errors = []
+            if config_content is not None:
+                try:
+                    self.system.restore_interface_config(subnet["interface"], config_content)
+                    self.system.restore_service_state(subnet["interface"], *service_state)
+                except BaseException as rollback_exc:
+                    rollback_errors.append(rollback_exc)
+            _raise_if_rollback_failed(exc, rollback_errors)
+            raise
+
+    # Peers
+
+    def list_peers(self, subnet_id: Optional[str] = None) -> list[dict[str, Any]]:
+        """Lista los peers sin exponer sus claves privadas."""
+        if subnet_id:
+            find_subnet(self.data, subnet_id)
+        subnet_names = {item["id"]: item["name"] for item in self.data["subnets"]}
+        result = []
+        for peer in self.data["keys"]:
+            if subnet_id and peer["subnet_id"] != subnet_id:
+                continue
+            item = {key: value for key, value in peer.items() if key != "private_key"}
+            item["subnet_name"] = subnet_names[peer["subnet_id"]]
+            result.append(item)
+        return copy.deepcopy(result)
+
+    def get_peer_private_key(self, name: str) -> str:
+        """Obtiene la clave privada de un peer."""
+        name = normalize_peer_lookup(name)
+        return str(find_peer(self.data, name)["private_key"])
+
+    def create_peer(self, name: str, subnet_id: str) -> dict[str, Any]:
+        """Crea y registra un peer en una subred."""
+        name = sanitize_peer_name(name, self.config.max_name_length)
+        if any(peer["name"] == name for peer in self.data["keys"]):
+            raise FileExistsError(f"Ya existe un peer llamado '{name}'")
+        subnet = find_subnet(self.data, subnet_id)
+        ip = self._next_available_ip(subnet)
+        private_key, public_key = self.system.generate_keypair()
+        peer = {
             "name": name,
             "private_key": private_key,
             "public_key": public_key,
             "ip": ip,
-            "network_type": network_type
+            "subnet_id": subnet_id,
         }
-        
-        # Registrar con WireGuard (si falla, no guardamos nada)
-        self._add_peer_to_wireguard(public_key, ip)
-        
-        # Añadir a la base de datos
-        self.keys_db["keys"].append(key_entry)
-        self._save_database()
-        
-        return {
-            "name": name,
-            "ip": ip,
-            "public_key": public_key,
-            "network_type": network_type
-        }
-    
-    def delete_key(self, name: str) -> bool:
-        """Elimina una llave de WireGuard."""
-        # Sanitizar nombre
-        name = sanitize_name(name)
-        
-        for i, key_entry in enumerate(self.keys_db["keys"]):
-            if key_entry["name"] == name:
-                # Eliminar de WireGuard
-                self._remove_peer_from_wireguard(key_entry["public_key"])
-                
-                # Eliminar de la base de datos
-                del self.keys_db["keys"][i]
-                self._save_database()
-                
-                return True
-        
-        raise Exception(f"No se encontró la llave '{name}'")
-    
-    def export_key_text(self, name: str) -> str:
-        """Devuelve la configuración de una llave como texto."""
-        # Sanitizar nombre
-        name = sanitize_name(name)
-        
-        for key_entry in self.keys_db["keys"]:
-            if key_entry["name"] == name:
-                return self._generate_config_file(key_entry)
-        
-        raise Exception(f"No se encontró la llave '{name}'")
-    
-    def export_key_file(self, name: str) -> str:
-        """Escribe la configuración de una llave a un archivo."""
-        # Sanitizar nombre
-        name = sanitize_name(name)
-        
-        for key_entry in self.keys_db["keys"]:
-            if key_entry["name"] == name:
-                config_content = self._generate_config_file(key_entry)
-                # Usar función segura para nombre de archivo (previene path traversal)
-                config_filename = safe_filename(name)
-                
-                with open(config_filename, 'w', encoding='utf-8') as f:
-                    f.write(config_content)
-                
-                return config_filename
-        
-        raise Exception(f"No se encontró la llave '{name}'")
-   
-    def export_key_mod_base64(self, name: str) -> str:
-        """Devuelve la configuración de una llave en formato modificado (especial) base64."""
-        import base64
-        
-        # Sanitizar nombre
-        name = sanitize_name(name)
-        
-        # Obtener configuración como texto
-        config_text = self.export_key_text(name)
-        
-        # Justo antes de la linea de DNS, insertar el parámetro especial de NetworkPrivacy especial para Windows.
-        config_lines = config_text.splitlines()
-        for i, line in enumerate(config_lines):
-            if line.startswith("DNS"):
-                config_lines.insert(i, "NetworkPrivacy = Private")
-                break
-            
-        config_text = "\n".join(config_lines)
-        
-        # Codificar en base64
-        config_bytes = config_text.encode('utf-8')
-        base64_bytes = base64.b64encode(config_bytes)
-        base64_string = base64_bytes.decode('utf-8')
-        
-        # Le concatenamos el prefijo especial
-        base64_string = name + "@" + base64_string
-        
-        return base64_string
-    
-    def move_key(self, name: str, new_ip: str) -> bool:
-        """Mueve una llave a una nueva IP"""
-        # Sanitizar y validar inputs
-        name = sanitize_name(name)
-        new_ip = validate_ip(new_ip)
-        
-        # Verificar que la IP no esté en uso
-        for key_entry in self.keys_db["keys"]:
-            if key_entry["name"] != name:
-                existing_ip = key_entry["ip"].split("/")[0]
-                if existing_ip == new_ip:
-                    raise Exception(f"La IP {new_ip} ya está en uso por '{key_entry['name']}'")
-        
-        # Buscar y actualizar la llave
-        for key_entry in self.keys_db["keys"]:
-            if key_entry["name"] == name:
-                old_ip = key_entry["ip"].split("/")[0]
-                
-                # Eliminar peer antiguo de WireGuard
-                self._remove_peer_from_wireguard(key_entry["public_key"])
-                
-                # Actualizar IP
-                key_entry["ip"] = f"{new_ip}/24"
-                self._save_database()
-                
-                # Añadir peer con nueva IP
-                self._add_peer_to_wireguard(key_entry["public_key"], new_ip)
-                
-                return True
-        
-        raise Exception(f"No se encontró la llave '{name}'")
 
-    def _ping_ip(self, ip: str) -> float:
-        """Realiza un ping a una IP con timeout de 500ms y devuelve la latencia."""
+        self.system.set_peer(subnet["interface"], public_key, ip)
+        self.data["keys"].append(peer)
         try:
-            # -c 1: enviar 1 paquete
-            # -W 0.5: esperar 500ms
-            cmd = ["ping", "-c", "1", "-W", f"{PING_TIMEOUT}", ip]
-            
-            output = subprocess.check_output(
-                cmd,
-                universal_newlines=True,
-                stderr=subprocess.DEVNULL
-            )
-            
-            # Buscar tiempo en la salida (time=XX.X ms)
-            match = re.search(r"time=([\d.]+)", output)
-            if match:
-                return float(match.group(1))
-            return -1.0
-        except Exception:
-            # Si hay error (timeout, error de comando, etc), asumimos fallo
-            return -1.0
+            self.storage.save(self.data)
+        except BaseException as exc:
+            self.data["keys"].remove(peer)
+            rollback_errors = []
+            try:
+                self.system.remove_peer(subnet["interface"], public_key)
+            except BaseException as rollback_exc:
+                rollback_errors.append(rollback_exc)
+            _raise_if_rollback_failed(exc, rollback_errors)
+            raise
+        return self._peer_result(peer)
 
-    def _ping_entry(self, ip_wg: str, local_ip: str = None) -> List:
-        """Realiza pings a las IPs de una entrada."""
-        latency_wg = self._ping_ip(ip_wg)
-        result = [ip_wg, latency_wg]
-        
-        if local_ip:
-            latency_local = self._ping_ip(local_ip)
-            result.append(latency_local)
-            
+    def delete_peer(self, name: str) -> None:
+        """Elimina un peer del sistema y de la persistencia."""
+        name = normalize_peer_lookup(name)
+        peer = find_peer(self.data, name)
+        subnet = find_subnet(self.data, peer["subnet_id"])
+        self.system.remove_peer(subnet["interface"], peer["public_key"], rollback_ip=peer["ip"])
+        self.data["keys"].remove(peer)
+        try:
+            self.storage.save(self.data)
+        except BaseException as exc:
+            self.data["keys"].append(peer)
+            rollback_errors = []
+            try:
+                self.system.set_peer(subnet["interface"], peer["public_key"], peer["ip"])
+            except BaseException as rollback_exc:
+                rollback_errors.append(rollback_exc)
+            _raise_if_rollback_failed(exc, rollback_errors)
+            raise
+
+    def move_peer(self, name: str, destination_subnet_id: Optional[str] = None, new_ip: Optional[str] = None) -> dict[str, Any]:
+        """Mueve un peer de subred o cambia su direccion IP."""
+        name = normalize_peer_lookup(name)
+        peer = find_peer(self.data, name)
+        source_subnet = find_subnet(self.data, peer["subnet_id"])
+        destination = find_subnet(self.data, destination_subnet_id or peer["subnet_id"])
+        destination_ip = self._validate_peer_ip(destination, new_ip, exclude_name=name) if new_ip else (peer["ip"] if destination["id"] == source_subnet["id"] else self._next_available_ip(destination))
+        if destination["id"] == source_subnet["id"] and destination_ip == peer["ip"]:
+            result = self._peer_result(peer)
+            result["profiles_require_reexport"] = False
+            return result
+
+        old_ip = peer["ip"]
+        old_subnet_id = peer["subnet_id"]
+        public_key = peer["public_key"]
+
+        if destination["id"] == source_subnet["id"]:
+            self.system.set_peer(
+                source_subnet["interface"],
+                public_key,
+                destination_ip,
+                rollback_ip=old_ip,
+            )
+        else:
+            self.system.set_peer(destination["interface"], public_key, destination_ip)
+            try:
+                self.system.remove_peer(source_subnet["interface"], public_key, rollback_ip=old_ip)
+            except BaseException as exc:
+                rollback_errors = []
+                try:
+                    self.system.remove_peer(destination["interface"], public_key)
+                except BaseException as rollback_exc:
+                    rollback_errors.append(rollback_exc)
+                _raise_if_rollback_failed(exc, rollback_errors)
+                raise
+
+        peer["ip"] = destination_ip
+        peer["subnet_id"] = destination["id"]
+        try:
+            self.storage.save(self.data)
+        except BaseException as exc:
+            peer["ip"] = old_ip
+            peer["subnet_id"] = old_subnet_id
+            rollback_errors = []
+            try:
+                self.system.set_peer(source_subnet["interface"], public_key, old_ip)
+                if destination["id"] != source_subnet["id"]:
+                    self.system.remove_peer(destination["interface"], public_key)
+            except BaseException as rollback_exc:
+                rollback_errors.append(rollback_exc)
+            _raise_if_rollback_failed(exc, rollback_errors)
+            raise
+
+        result = self._peer_result(peer)
+        result["profiles_require_reexport"] = True
         return result
 
-    def _ping_network(self, network_type: int) -> List[List]:
-        """Realiza pings a todas las IPs de un tipo de red en paralelo."""
-        # Obtener entradas del tipo de red
-        target_entries = []
-        for key in self.keys_db["keys"]:
-            current_net_type = key.get('network_type', 1)
-            if current_net_type == network_type:
-                # Extraer IP sin máscara
-                ip_wg = key['ip'].split('/')[0]
-                local_ip = key.get('localip')  # Obtener localip si existe
-                target_entries.append((ip_wg, local_ip))
-        
-        results = []
-        if not target_entries:
-            return results
-            
-        # Ejecutar pings en paralelo
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(50, len(target_entries))) as executor:
-            future_to_entry = {executor.submit(self._ping_entry, ip_wg, local_ip): ip_wg for ip_wg, local_ip in target_entries}
-            for future in concurrent.futures.as_completed(future_to_entry):
-                try:
-                    res = future.result()
-                    results.append(res)
-                except Exception:
-                    # En caso de error inesperado en _ping_entry
-                    ip_wg = future_to_entry[future]
-                    results.append([ip_wg, -1.0])
+    # Exportacion y diagnostico
 
-        # Ordenar resultados por IP para consistencia
-        results.sort(key=lambda x: [int(part) for part in x[0].split('.')])
+    def export_peer_text(self, name: str) -> str:
+        """Genera la configuracion WireGuard de un peer."""
+        name = normalize_peer_lookup(name)
+        peer = find_peer(self.data, name)
+        subnet = find_subnet(self.data, peer["subnet_id"])
+        network = ip_network(subnet["cidr"])
+        allowed_ips = self._allowed_ips_for(subnet)
+        return f"[Interface]\nPrivateKey = {peer['private_key']}\nAddress = {peer['ip']}/{network.prefixlen}\nDNS = {subnet['dns']}\n\n[Peer]\nPublicKey = {subnet['server_public_key']}\nAllowedIPs = {', '.join(allowed_ips)}\nEndpoint = {subnet['endpoint_host']}:{subnet['listen_port']}\n"
+
+    def export_peer_file(self, name: str, directory: Optional[Path] = None) -> Path:
+        """Exporta la configuracion de un peer a un archivo nuevo."""
+        name = normalize_peer_lookup(name)
+        path = (directory or Path.cwd()) / safe_filename(name)
+        content = self.export_peer_text(name)
+        descriptor: Optional[int] = None
+        created = False
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output_file:
+                descriptor = None
+                output_file.write(content)
+        except FileExistsError as exc:
+            raise FileExistsError(f"El archivo {path} ya existe") from exc
+        except BaseException:
+            if descriptor is not None:
+                os.close(descriptor)
+            if created:
+                path.unlink(missing_ok=True)
+            raise
+        return path
+
+    def export_peer_mod_base64(self, name: str) -> str:
+        """Exporta un perfil privado codificado en base64."""
+        name = normalize_peer_lookup(name)
+        lines = self.export_peer_text(name).splitlines()
+        dns_index = next(
+            (index for index, line in enumerate(lines) if line.startswith("DNS =")),
+            None,
+        )
+        if dns_index is None:
+            raise RuntimeError("No se encontro la seccion DNS en la configuracion")
+        lines.insert(dns_index + 1, "NetworkPrivacy = Private")
+        encoded = base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
+        return f"{name}@{encoded}"
+
+    def ping_subnet(self, subnet_id: str) -> list[dict[str, Any]]:
+        """Mide en paralelo la conectividad de los peers de una subred."""
+        find_subnet(self.data, subnet_id)
+        peers = [peer for peer in self.data["keys"] if peer["subnet_id"] == subnet_id]
+        if not peers:
+            return []
+
+        results = []
+        workers = min(20, len(peers))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_peer = {executor.submit(self._ping_peer, peer): peer for peer in peers}
+            for future in as_completed(future_to_peer):
+                peer = future_to_peer[future]
+                try:
+                    results.append(future.result())
+                except Exception:
+                    results.append(
+                        {
+                            "name": peer["name"],
+                            "wireguard_ip": peer["ip"],
+                            "wireguard_latency_ms": -1.0,
+                            "local_ip": peer.get("localip"),
+                            "local_latency_ms": -1.0 if peer.get("localip") else None,
+                        }
+                    )
+        results.sort(key=lambda item: int(ip_address(item["wireguard_ip"])))
         return results
 
-    def ping_all_private_network(self) -> List[List]:
-        """Realiza ping a toda la red privada (tipo 0)."""
-        return self._ping_network(0)
+    def health(self) -> dict[str, Any]:
+        """Resume el estado de la base y las interfaces gestionadas."""
+        interfaces = [
+            {
+                "subnet_id": subnet["id"],
+                "interface": subnet["interface"],
+                "active": self.system.interface_is_active(subnet["interface"]),
+            }
+            for subnet in self.data["subnets"]
+        ]
+        return {
+            "status": "ok" if all(item["active"] for item in interfaces) else "degraded",
+            "database_version": self.data["version"],
+            "interfaces": interfaces,
+        }
 
-    def ping_all_users_network(self) -> List[List]:
-        """Realiza ping a toda la red de usuarios (tipo 1)."""
-        return self._ping_network(1)
+    # Helpers internos
 
-    def list_keys(self) -> List[Dict]:
-        """Lista todas las llaves registradas"""
-        return self.keys_db["keys"]
-    
+    def _subnet_result(self, subnet: dict[str, Any]) -> dict[str, Any]:
+        """Prepara una subred para devolverla al consumidor."""
+        result = copy.deepcopy(subnet)
+        result["peer_count"] = sum(peer["subnet_id"] == subnet["id"] for peer in self.data["keys"])
+        result["active"] = self.system.interface_is_active(subnet["interface"])
+        return result
 
-# Menú interactivo
-def interactive_menu():
-    """Menú interactivo."""
-    manager = WireGuardKeyManager()
-    
+    def _peer_result(self, peer: dict[str, Any]) -> dict[str, Any]:
+        """Prepara los datos publicos de un peer para devolverlos."""
+        subnet = find_subnet(self.data, peer["subnet_id"])
+        return {
+            "name": peer["name"],
+            "public_key": peer["public_key"],
+            "ip": peer["ip"],
+            "subnet_id": peer["subnet_id"],
+            "subnet_name": subnet["name"],
+        }
+
+    def _unique_subnet_id(self, initial_id: str) -> str:
+        """Obtiene un identificador de subred que no este en uso."""
+        used = {subnet["id"] for subnet in self.data["subnets"]}
+        if initial_id not in used:
+            return initial_id
+        suffix = 2
+        while f"{initial_id}-{suffix}" in used:
+            suffix += 1
+        return f"{initial_id}-{suffix}"
+
+    def _validate_new_network(self, cidr: str) -> IPv4Network:
+        """Valida que una nueva red IPv4 sea util y no se solape."""
+        try:
+            network = ip_network(str(cidr).strip(), strict=True)
+        except ValueError as exc:
+            raise ValueError("El CIDR de la subred no es valido") from exc
+        if network.version != 4:
+            raise ValueError("Solo se admiten subredes IPv4")
+        if network.prefixlen > 30:
+            raise ValueError("La subred debe disponer de al menos dos IPs utiles")
+        for subnet in self.data["subnets"]:
+            existing = ip_network(subnet["cidr"])
+            if network.overlaps(existing):
+                raise FileExistsError(f"La red {network} se solapa con {existing}")
+        return network
+
+    def _next_interface_and_port(self) -> tuple[str, int]:
+        """Busca la siguiente interfaz y puerto disponibles."""
+        used_interfaces = {subnet["interface"] for subnet in self.data["subnets"]}
+        used_ports = {subnet["listen_port"] for subnet in self.data["subnets"]}
+        index = 0
+        while True:
+            interface = f"{self.config.wg_interface_prefix}{index}"
+            port = self.config.wg_base_port + index
+            if port > 65535:
+                raise FileExistsError("No quedan puertos disponibles desde WG_BASE_PORT")
+            if interface not in used_interfaces and not self.system.config_exists(interface) and not self.system.interface_is_active(interface) and port not in used_ports:
+                return interface, port
+            index += 1
+
+    def _validate_allowed_subnets(self, values: Any, own_id: str) -> list[str]:
+        """Valida y normaliza las subredes permitidas."""
+        requested = _as_string_list(values)
+        existing = {subnet["id"] for subnet in self.data["subnets"]}
+        unknown = [item for item in requested if item != own_id and item not in existing]
+        if unknown:
+            raise KeyError("Subredes permitidas desconocidas: " + ", ".join(unknown))
+        result = [own_id]
+        for item in requested:
+            if item not in result:
+                result.append(item)
+        return result
+
+    def _validate_extra_allowed_ips(self, values: Any) -> list[str]:
+        """Valida y normaliza redes IPv4 permitidas adicionales."""
+        result = []
+        for raw_value in _as_string_list(values):
+            try:
+                network = ip_network(raw_value, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"AllowedIP invalida: {raw_value}") from exc
+            if network.version != 4:
+                raise ValueError("Solo se admiten AllowedIPs IPv4")
+            normalized = str(network)
+            if normalized not in result:
+                result.append(normalized)
+        return result
+
+    def _next_available_ip(self, subnet: dict[str, Any]) -> str:
+        """Obtiene la siguiente direccion IP libre de una subred."""
+        network = ip_network(subnet["cidr"])
+        used = {peer["ip"] for peer in self.data["keys"] if peer["subnet_id"] == subnet["id"]}
+        server_ip = subnet["server_ip"]
+        for candidate in network.hosts():
+            value = str(candidate)
+            if value != server_ip and value not in used:
+                return value
+        raise FileExistsError(f"No quedan IPs disponibles en {network}")
+
+    def _validate_peer_ip(self, subnet: dict[str, Any], value: str, exclude_name: Optional[str] = None) -> str:
+        """Valida que una IP de peer este libre y pertenezca a la subred."""
+        normalized = _validate_ipv4(value, "La IP del peer")
+        address = ip_address(normalized)
+        network = ip_network(subnet["cidr"])
+        if address not in network:
+            raise ValueError(f"La IP debe pertenecer a {network}")
+        if normalized == subnet["server_ip"] or address in (
+            network.network_address,
+            network.broadcast_address,
+        ):
+            raise ValueError("La IP indicada esta reservada")
+        for peer in self.data["keys"]:
+            if peer["name"] != exclude_name and peer["ip"] == normalized:
+                raise FileExistsError(f"La IP {normalized} ya pertenece a '{peer['name']}'")
+        return normalized
+
+    def _allowed_ips_for(self, subnet: dict[str, Any]) -> list[str]:
+        """Reune las redes permitidas para los peers de una subred."""
+        result = []
+        for allowed_id in subnet["allowed_subnet_ids"]:
+            cidr = find_subnet(self.data, allowed_id)["cidr"]
+            if cidr not in result:
+                result.append(cidr)
+        for cidr in subnet["extra_allowed_ips"]:
+            if cidr not in result:
+                result.append(cidr)
+        return result
+
+    def _ping_peer(self, peer: dict[str, Any]) -> dict[str, Any]:
+        """Mide la latencia WireGuard y local de un peer."""
+        local_ip = peer.get("localip")
+        if local_ip:
+            local_ip = _validate_ipv4(local_ip, "localip")
+        wireguard_latency = self.system.ping_ip(peer["ip"])
+        local_latency = None
+        if local_ip:
+            try:
+                local_latency = self.system.ping_ip(local_ip)
+            except Exception:
+                local_latency = -1.0
+        return {
+            "name": peer["name"],
+            "wireguard_ip": peer["ip"],
+            "wireguard_latency_ms": wireguard_latency,
+            "local_ip": local_ip,
+            "local_latency_ms": local_latency,
+        }
+
+
+def _normalize_peer_allowed_ips(peers: dict[str, Iterable[str]], source: str) -> dict[str, set[str]]:
+    """Normaliza las redes permitidas de cada clave publica."""
+    normalized = {}
+    for public_key, allowed_ips in peers.items():
+        values = set()
+        for cidr in allowed_ips:
+            try:
+                values.add(str(ip_network(cidr, strict=False)))
+            except ValueError as exc:
+                raise StorageError(f"AllowedIP invalida para {public_key} en {source}: {cidr}") from exc
+        normalized[public_key] = values
+    return normalized
+
+
+def _parse_config_peer_allowed_ips(content: str) -> dict[str, set[str]]:
+    """Extrae peers y redes permitidas de una configuracion WireGuard."""
+    peers: dict[str, set[str]] = {}
+    current_public_key: Optional[str] = None
+    in_peer = False
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_peer = line.casefold() == "[peer]"
+            current_public_key = None
+            continue
+        if not in_peer or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key.casefold() == "publickey":
+            current_public_key = value
+            peers.setdefault(value, set())
+        elif key.casefold() == "allowedips" and current_public_key:
+            peers[current_public_key].update(item.strip() for item in value.split(",") if item.strip())
+    return peers
+
+
+def _parse_config_peer_endpoints(content: str) -> dict[str, str]:
+    """Extrae los endpoints configurados para los peers de un archivo."""
+    endpoints: dict[str, str] = {}
+    current_public_key = None
+    in_peer = False
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if line.startswith("["):
+            in_peer = line.casefold() == "[peer]"
+            current_public_key = None
+            continue
+        if not in_peer or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key.casefold() == "publickey":
+            current_public_key = value
+        elif key.casefold() == "endpoint" and current_public_key:
+            if not value or any(character.isspace() for character in value):
+                raise StorageError(f"Endpoint invalido para el peer {current_public_key}")
+            endpoints[current_public_key] = value
+    return endpoints
+
+
+def _assert_peer_map_matches(actual: dict[str, Iterable[str]], expected: dict[str, Iterable[str]], source: str) -> None:
+    """Comprueba que dos mapas de peers y redes coincidan."""
+    normalized_actual = _normalize_peer_allowed_ips(actual, source)
+    normalized_expected = _normalize_peer_allowed_ips(expected, "base legacy")
+    if normalized_actual != normalized_expected:
+        raise StorageError(f"Los peers o AllowedIPs de {source} no coinciden con la base antigua")
+
+
+def _create_backup_directory(root: Path) -> Path:
+    """Crea un directorio unico para respaldar una migracion."""
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for suffix in range(1000):
+        name = f"wireguard-keymanager-backup-{timestamp}"
+        if suffix:
+            name = f"{name}-{suffix}"
+        path = root / name
+        try:
+            path.mkdir(mode=0o700, parents=True, exist_ok=False)
+        except FileExistsError:
+            continue
+        return path
+    raise StorageError("No se pudo crear un directorio de backup unico")
+
+
+def migrate_legacy_database(config: AppConfig, *, assume_yes: bool = False) -> dict[str, Any]:
+    """Convierte la base antigua y recrea las interfaces del servidor."""
+    storage = JsonStorage(config.db_path)
+    raw = storage.load_raw()
+    if raw.get("version") == 2:
+        validate_database(raw)
+        return {"status": "already_current", "message": "La base ya usa la version 2"}
+    if "version" in raw:
+        raise StorageError(f"Version de base de datos no soportada: {raw.get('version')}")
+    if not is_legacy_database(raw):
+        raise StorageError("La base sin version no coincide con el formato antiguo conocido")
+    legacy_peers = raw.get("keys")
+    if not isinstance(legacy_peers, list):
+        raise StorageError("La base antigua no contiene una lista 'keys' valida")
+
+    system = WireGuardSystem(config)
+    if system.config_exists("wg1") or system.interface_is_active("wg1"):
+        raise FileExistsError("wg1 ya existe o esta activa; retirela manualmente antes de migrar")
+    if config.wg_base_port + 1 > 65535:
+        raise ValueError("WG_BASE_PORT no deja espacio para el segundo puerto")
+
+    network_specs = [
+        ("red-privada", "Red privada", ip_network("10.1.1.0/24"), "wg0", config.wg_base_port),
+        ("usuarios", "Usuarios", ip_network("10.1.2.0/24"), "wg1", config.wg_base_port + 1),
+    ]
+    server_keys = [system.generate_keypair(), system.generate_keypair()]
+    subnets = []
+    for spec, (_, public_key) in zip(network_specs, server_keys):
+        subnet_id, name, network, interface, port = spec
+        subnets.append(
+            {
+                "id": subnet_id,
+                "name": name,
+                "cidr": str(network),
+                "server_ip": str(next(network.hosts())),
+                "interface": interface,
+                "listen_port": port,
+                "endpoint_host": config.default_endpoint_host,
+                "dns": _validate_ipv4(
+                    config.default_dns or config.legacy_dns,
+                    "WG_DEFAULT_DNS o DNS_SERVER",
+                ),
+                "server_public_key": public_key,
+                "allowed_subnet_ids": ["red-privada", "usuarios"],
+                "extra_allowed_ips": [],
+            }
+        )
+
+    migrated_peers = []
+    pending_reserved = []
+    used_by_subnet = {"red-privada": set(), "usuarios": set()}
+    ip_changes = []
+    seen_names = set()
+    seen_old_ips = set()
+    for legacy in legacy_peers:
+        if not isinstance(legacy, dict):
+            raise StorageError("La base antigua contiene un peer que no es un objeto")
+        name = normalize_peer_lookup(str(legacy.get("name", "")))
+        if name in seen_names:
+            raise StorageError(f"Nombre de peer duplicado: {name}")
+        seen_names.add(name)
+        raw_legacy_ip = str(legacy.get("ip", "")).strip()
+        try:
+            if "/" in raw_legacy_ip:
+                address_text, prefix_text = raw_legacy_ip.rsplit("/", 1)
+                if prefix_text != "24":
+                    raise ValueError("la unica mascara legacy admitida es /24")
+                legacy_interface = ip_interface(f"{address_text}/24")
+                if legacy_interface.version != 4:
+                    raise ValueError("la IP legacy debe ser IPv4")
+                old_ip = legacy_interface.ip
+            else:
+                old_ip = ip_address(raw_legacy_ip)
+        except ValueError as exc:
+            raise StorageError(f"IP antigua invalida en '{name}'") from exc
+        if old_ip in network_specs[0][2]:
+            subnet_id = "red-privada"
+            network = network_specs[0][2]
+        elif old_ip in network_specs[1][2]:
+            subnet_id = "usuarios"
+            network = network_specs[1][2]
+        else:
+            raise StorageError(f"La IP de '{name}' no pertenece a una red antigua")
+        if old_ip in (network.network_address, network.broadcast_address):
+            raise StorageError(f"La IP de '{name}' es una direccion de red o broadcast")
+        legacy_type = legacy.get("network_type")
+        expected_type = 0 if subnet_id == "red-privada" else 1
+        if legacy_type is not None and (type(legacy_type) is not int or legacy_type != expected_type):
+            raise StorageError(f"network_type e IP se contradicen en el peer '{name}'")
+        if not legacy.get("private_key") or not legacy.get("public_key"):
+            raise StorageError(f"El peer '{name}' no contiene sus claves")
+        if str(old_ip) in seen_old_ips:
+            raise StorageError(f"IP duplicada en la base antigua: {old_ip}")
+        seen_old_ips.add(str(old_ip))
+        derived_public_key = system.derive_public_key(str(legacy["private_key"]))
+        if derived_public_key != legacy["public_key"]:
+            raise StorageError(f"Las claves del peer '{name}' no corresponden")
+
+        peer = {
+            "name": name,
+            "private_key": legacy["private_key"],
+            "public_key": legacy["public_key"],
+            "ip": str(old_ip),
+            "subnet_id": subnet_id,
+        }
+        if "localip" in legacy:
+            if not isinstance(legacy["localip"], str) or not legacy["localip"]:
+                raise StorageError(f"localip invalida en el peer '{name}'")
+            peer["localip"] = _validate_ipv4(legacy["localip"], "localip")
+        server_ip = str(next(network.hosts()))
+        if str(old_ip) == server_ip:
+            pending_reserved.append((peer, str(old_ip)))
+        else:
+            if str(old_ip) in used_by_subnet[subnet_id]:
+                raise StorageError(f"IP duplicada en la base antigua: {old_ip}")
+            used_by_subnet[subnet_id].add(str(old_ip))
+        migrated_peers.append(peer)
+
+    legacy_peer_map = {peer["public_key"]: {f"{peer['ip']}/32"} for peer in migrated_peers}
+    subnet_lookup = {subnet["id"]: subnet for subnet in subnets}
+    for peer, old_ip in pending_reserved:
+        subnet = subnet_lookup[peer["subnet_id"]]
+        network = ip_network(subnet["cidr"])
+        replacement = next(
+            (str(candidate) for candidate in network.hosts() if str(candidate) != subnet["server_ip"] and str(candidate) not in used_by_subnet[peer["subnet_id"]]),
+            None,
+        )
+        if replacement is None:
+            raise StorageError(f"No hay IP libre para migrar '{peer['name']}'")
+        peer["ip"] = replacement
+        used_by_subnet[peer["subnet_id"]].add(replacement)
+        ip_changes.append({"name": peer["name"], "old_ip": old_ip, "new_ip": replacement})
+
+    new_data = {"version": 2, "subnets": subnets, "keys": migrated_peers}
+    validate_database(new_data)
+
+    old_wg0 = system.read_config("wg0")
+    legacy_peer_endpoints = _parse_config_peer_endpoints(old_wg0 or "")
+    old_service_state = system.service_state("wg0")
+    old_interface_active = system.interface_is_active("wg0")
+    if old_wg0 is None and old_interface_active:
+        raise WireGuardError("wg0 esta activa pero no tiene un archivo de configuracion")
+    if old_interface_active and not re.search(r"^SaveConfig\s*=\s*true\s*$", old_wg0 or "", re.IGNORECASE | re.MULTILINE):
+        raise StorageError("wg0 esta activa pero no usa SaveConfig = true; no se detendra automaticamente")
+    if old_interface_active:
+        _assert_peer_map_matches(system.peer_allowed_ips("wg0"), legacy_peer_map, "wg0 activa")
+    elif old_wg0 is not None:
+        _assert_peer_map_matches(
+            _parse_config_peer_allowed_ips(old_wg0),
+            legacy_peer_map,
+            "wg0.conf",
+        )
+    elif legacy_peer_map:
+        raise StorageError("La base contiene peers pero no existe wg0 ni wg0.conf")
+
+    extra_directives = []
+    unsupported_peer_directives = []
+    current_section = ""
+    for raw_line in (old_wg0 or "").splitlines():
+        line = raw_line.strip()
+        if line.startswith("["):
+            current_section = line.casefold()
+            continue
+        if "=" in line:
+            directive = line.split("=", 1)[0].strip()
+            normalized_directive = directive.casefold()
+            if current_section == "[interface]" and normalized_directive not in {
+                "address",
+                "privatekey",
+                "listenport",
+                "saveconfig",
+            }:
+                extra_directives.append(directive)
+            if current_section == "[peer]" and normalized_directive not in {
+                "publickey",
+                "allowedips",
+                "endpoint",
+            }:
+                unsupported_peer_directives.append(directive)
+    if unsupported_peer_directives:
+        raise StorageError("wg0.conf contiene directivas de peer no migrables: " + ", ".join(sorted(set(unsupported_peer_directives))))
+
+    print("Esta operacion detendra wg0 y recreara wg0/wg1 con claves nuevas.")
+    print("Todos los clientes tendran que importar de nuevo su perfil.")
+    if ip_changes:
+        print("Las siguientes IPs reservadas cambiaran:")
+        for change in ip_changes:
+            print(f"  {change['name']}: {change['old_ip']} -> {change['new_ip']}")
+    if extra_directives:
+        print("AVISO: wg0 contiene directivas de interfaz que no se migraran: " + ", ".join(sorted(set(extra_directives))))
+    if not assume_yes:
+        confirmation = input("Escriba MIGRAR para continuar: ").strip()
+        if confirmation != "MIGRAR":
+            raise RuntimeError("Migracion cancelada")
+
+    backup_dir = _create_backup_directory(config.wg_config_dir)
+    storage.backup_to(backup_dir / "database")
+    system.backup_configs(["wg0"], backup_dir / "configs-initial")
+    created_interfaces = []
+    rollback_config = old_wg0
+    old_config_removed = False
+    try:
+        if old_wg0 is not None:
+            system.stop_interface("wg0")
+            if system.interface_is_active("wg0"):
+                raise WireGuardError("No se pudo detener wg0; no se eliminara su archivo")
+            rollback_config = system.read_config("wg0")
+            if rollback_config is None:
+                raise WireGuardError("wg0.conf desaparecio al detener la interfaz")
+            _assert_peer_map_matches(
+                _parse_config_peer_allowed_ips(rollback_config),
+                legacy_peer_map,
+                "wg0.conf despues de detener la interfaz",
+            )
+            system.backup_configs(["wg0"], backup_dir / "configs-stopped")
+        old_config_removed = True
+        system.remove_config("wg0")
+        for subnet, (private_key, _) in zip(subnets, server_keys):
+            system.create_interface(subnet["interface"], subnet["server_ip"], subnet["cidr"], subnet["listen_port"], private_key)
+            created_interfaces.append(subnet["interface"])
+        for peer in migrated_peers:
+            subnet = subnet_lookup[peer["subnet_id"]]
+            system.set_peer(subnet["interface"], peer["public_key"], peer["ip"], save=False, endpoint=legacy_peer_endpoints.get(peer["public_key"]))
+        for subnet in subnets:
+            system.save_interface(subnet["interface"])
+        storage.save(new_data)
+    except BaseException as exc:
+        rollback_errors = []
+        for interface in reversed(created_interfaces):
+            try:
+                system.delete_interface(interface)
+            except BaseException as rollback_exc:
+                rollback_errors.append(rollback_exc)
+        if rollback_config is not None and old_config_removed:
+            try:
+                system.restore_interface_config("wg0", rollback_config)
+            except BaseException as rollback_exc:
+                rollback_errors.append(rollback_exc)
+        if old_wg0 is not None:
+            try:
+                system.restore_service_state("wg0", *old_service_state)
+            except BaseException as rollback_exc:
+                rollback_errors.append(rollback_exc)
+        _raise_if_rollback_failed(exc, rollback_errors)
+        raise
+
+    return {
+        "status": "migrated",
+        "backup_directory": str(backup_dir),
+        "profiles_to_reexport": [peer["name"] for peer in migrated_peers],
+        "ip_changes": ip_changes,
+        "dropped_interface_directives": sorted(set(extra_directives)),
+    }
+
+
+def _print_subnets(manager: WireGuardKeyManager) -> None:
+    """Muestra las subredes disponibles en la consola."""
+    subnets = manager.list_subnets()
+    if not subnets:
+        print("No hay subredes registradas.")
+        return
+    for subnet in subnets:
+        status = "activa" if subnet["active"] else "inactiva"
+        print(f"- {subnet['id']}: {subnet['name']} | {subnet['cidr']} | {subnet['interface']}:{subnet['listen_port']} | {subnet['peer_count']} peers | {status}")
+
+
+def _select_subnet(manager: WireGuardKeyManager, prompt: str = "ID de subred: ") -> str:
+    """Solicita y valida una subred desde la consola."""
+    _print_subnets(manager)
+    subnet_id = input(prompt).strip()
+    find_subnet(manager.data, subnet_id)
+    return subnet_id
+
+
+def interactive_menu(config: AppConfig) -> None:
+    """Ejecuta el menu interactivo de administracion."""
+    manager = WireGuardKeyManager(config)
     while True:
-        print("\n=== Gestor de Llaves WireGuard ===")
-        print("1. Listar llaves")
-        print("2. Crear llave")
-        print("3. Exportar llave (texto)")
-        print("4. Exportar llave (archivo)")
-        print("5. Exportar llave (base64 modificado)")
-        print("6. Eliminar llave")
-        print("7. Mover llave a otra IP")
-        print("9. Ping a toda la red privada")
-        print("10. Ping a toda la red de usuarios")
+        print("\n=== Gestor WireGuard ===")
+        print("1. Listar subredes")
+        print("2. Crear subred")
+        print("3. Editar subred")
+        print("4. Eliminar subred")
+        print("5. Listar peers")
+        print("6. Crear peer")
+        print("7. Exportar peer")
+        print("8. Mover peer")
+        print("9. Eliminar peer")
+        print("10. Ping a subred")
         print("11. Salir")
-        
-        choice = input("\nSeleccione una opción: ").strip()
-        
+        try:
+            choice = input("Seleccione una opcion: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nSaliendo...")
+            return
+
         try:
             if choice == "1":
-                keys = manager.list_keys()
-                if not keys:
-                    print("\nNo hay llaves registradas.")
-                else:
-                    print("\n--- Llaves Registradas ---")
-                    for idx, key in enumerate(keys, start=1):
-                        net_type = key.get('network_type', 1)
-                        net_label = "Red Privada" if net_type == 0 else "Usuario"
-                        print(f"  {idx}. {key['name']} @ {key['ip']} ({net_label}) [{key['public_key']}]")
-                        print()
-            
+                _print_subnets(manager)
             elif choice == "2":
-                name = input("Ingrese el nombre de la llave: ").strip()
-                
-                # Validar nombre antes de continuar
-                try:
-                    name = sanitize_name(name)
-                except ValueError as e:
-                    print(f"Error: {e}")
-                    continue
-                
-                print("Tipo de dispositivo:")
-                print("  0 - Red privada (10.1.1.X)")
-                print("  1 - Usuario (10.1.2.X)")
-                net_type_input = input("Seleccione tipo [1]: ").strip()
-                
-                try:
-                    if net_type_input == "":
-                        network_type = 1
-                    else:
-                        # Validar que sea numérico
-                        network_type = int(net_type_input)
-                        network_type = validate_network_type(network_type)
-                except (ValueError, TypeError) as e:
-                    print(f"Error: Tipo inválido. {e}")
-                    continue
-                
-                result = manager.create_key(name, network_type)
-                net_label = "Red Privada" if network_type == 0 else "Usuario"
-                print(f"\n✓ Llave creada exitosamente:")
-                print(f"  Nombre: {result['name']}")
-                print(f"  Tipo: {net_label}")
-                print(f"  IP: {result['ip']}")
-                print(f"  Llave Pública: {result['public_key'][:40]}...")
-            
+                name = input("Nombre visible: ").strip()
+                cidr = input("CIDR IPv4 (ej. 10.20.0.0/24): ").strip()
+                endpoint = input(f"Host publico [{config.default_endpoint_host}]: ").strip()
+                dns = input("DNS [primera IP de la subred]: ").strip()
+                _print_subnets(manager)
+                allowed = input("IDs de otras subredes permitidas, separados por coma: ")
+                extras = input("CIDRs adicionales, separados por coma: ")
+                result = manager.create_subnet(name, cidr, endpoint, dns, allowed, extras)
+                print(json.dumps(result, indent=2, ensure_ascii=False))
             elif choice == "3":
-                name = input("Ingrese el nombre de la llave: ").strip()
-                
-                try:
-                    config = manager.export_key_text(name)
-                    print(f"\n--- Configuración de '{name}' ---")
-                    print(config)
-                except (ValueError, Exception) as e:
-                    print(f"Error: {e}")
-            
+                subnet_id = _select_subnet(manager)
+                subnet = find_subnet(manager.data, subnet_id)
+                name = input(f"Nombre [{subnet['name']}]: ").strip() or None
+                endpoint = input(f"Host publico [{subnet['endpoint_host']}]: ").strip() or None
+                dns = input(f"DNS [{subnet['dns']}]: ").strip() or None
+                allowed_input = input("IDs permitidos [Enter conserva, '-' solo la propia]: ").strip()
+                extras_input = input("CIDRs adicionales [Enter conserva, '-' limpia]: ").strip()
+                allowed = None if not allowed_input else ([] if allowed_input == "-" else allowed_input)
+                extras = None if not extras_input else ([] if extras_input == "-" else extras_input)
+                result = manager.update_subnet(
+                    subnet_id,
+                    name=name,
+                    endpoint_host=endpoint,
+                    dns=dns,
+                    allowed_subnet_ids=allowed,
+                    extra_allowed_ips=extras,
+                )
+                print(json.dumps(result, indent=2, ensure_ascii=False))
             elif choice == "4":
-                name = input("Ingrese el nombre de la llave: ").strip()
-                
-                try:
-                    filename = manager.export_key_file(name)
-                    print(f"\n✓ Archivo de configuración creado: {filename}")
-                except (ValueError, Exception) as e:
-                    print(f"Error: {e}")
-                    
+                subnet_id = _select_subnet(manager)
+                if input(f"Escriba ELIMINAR para borrar {subnet_id}: ").strip() == "ELIMINAR":
+                    manager.delete_subnet(subnet_id)
+                    print("Subred eliminada.")
             elif choice == "5":
-                name = input("Ingrese el nombre de la llave: ").strip()
-                
-                try:
-                    base64_mod = manager.export_key_mod_base64(name)
-                    print(f"\n--- Configuración en Base64 Modificado de '{name}' ---")
-                    print(base64_mod)
-                except (ValueError, Exception) as e:
-                    print(f"Error: {e}")
-            
+                _print_subnets(manager)
+                subnet_id = input("Filtrar por ID [Enter muestra todos]: ").strip() or None
+                peers = manager.list_peers(subnet_id)
+                print(json.dumps(peers, indent=2, ensure_ascii=False))
             elif choice == "6":
-                name = input("Ingrese el nombre de la llave a eliminar: ").strip()
-                
-                try:
-                    manager.delete_key(name)
-                    print(f"\n✓ Llave '{name}' eliminada exitosamente")
-                except (ValueError, Exception) as e:
-                    print(f"Error: {e}")
-                    continue
-            
+                subnet_id = _select_subnet(manager)
+                name = input("Nombre del peer: ").strip()
+                print(json.dumps(manager.create_peer(name, subnet_id), indent=2, ensure_ascii=False))
             elif choice == "7":
-                name = input("Ingrese el nombre de la llave: ").strip()
-                new_ip = input("Ingrese la nueva IP (10.1.2.X): ").strip()
-                
-                try:
-                    manager.move_key(name, new_ip)
-                    print(f"\n✓ Llave '{name}' movida a {new_ip} exitosamente")
-                except (ValueError, Exception) as e:
-                    print(f"Error: {e}")
-                    continue
-
+                name = input("Nombre del peer: ").strip()
+                mode = input("Formato: 1=texto, 2=archivo, 3=base64: ").strip()
+                if mode == "1":
+                    print(manager.export_peer_text(name))
+                elif mode == "2":
+                    print(f"Archivo creado: {manager.export_peer_file(name)}")
+                elif mode == "3":
+                    print(manager.export_peer_mod_base64(name))
+                else:
+                    print("Formato invalido.")
+            elif choice == "8":
+                name = input("Nombre del peer: ").strip()
+                _print_subnets(manager)
+                destination = input("ID destino [Enter conserva subred]: ").strip() or None
+                new_ip = input("Nueva IP [Enter asignacion automatica]: ").strip() or None
+                print(json.dumps(manager.move_peer(name, destination, new_ip), indent=2, ensure_ascii=False))
             elif choice == "9":
-                print("\nHaciendo ping a toda la red privada (max 500ms)...")
-                try:
-                    results = manager.ping_all_private_network()
-                    if not results:
-                        print("No hay dispositivos en la red privada.")
-                    else:
-                        print(f"\n--- Resultados Red Privada ({len(results)} IPs) ---")
-                        for item in results:
-                            ip = item[0]
-                            latency_wg = item[1]
-                            status_wg = f"{latency_wg} ms" if latency_wg >= 0 else "TIMEOUT"
-                            
-                            if len(item) > 2:
-                                latency_local = item[2]
-                                status_local = f"{latency_local} ms" if latency_local >= 0 else "TIMEOUT"
-                                print(f"  {ip:<15} : WG={status_wg:<10} LOCAL={status_local}")
-                            else:
-                                print(f"  {ip:<15} : {status_wg}")
-                except Exception as e:
-                    print(f"Error ejecutando pings: {e}")
-
+                name = input("Nombre del peer: ").strip()
+                if input(f"Escriba ELIMINAR para borrar {name}: ").strip() == "ELIMINAR":
+                    manager.delete_peer(name)
+                    print("Peer eliminado.")
             elif choice == "10":
-                print("\nHaciendo ping a toda la red de usuarios (max 500ms)...")
-                try:
-                    results = manager.ping_all_users_network()
-                    if not results:
-                        print("No hay usuarios registrados.")
-                    else:
-                        print(f"\n--- Resultados Red Usuarios ({len(results)} IPs) ---")
-                        for item in results:
-                            ip = item[0]
-                            latency_wg = item[1]
-                            status_wg = f"{latency_wg} ms" if latency_wg >= 0 else "TIMEOUT"
-                            
-                            if len(item) > 2:
-                                latency_local = item[2]
-                                status_local = f"{latency_local} ms" if latency_local >= 0 else "TIMEOUT"
-                                print(f"  {ip:<15} : WG={status_wg:<10} LOCAL={status_local}")
-                            else:
-                                print(f"  {ip:<15} : {status_wg}")
-                except Exception as e:
-                    print(f"Error ejecutando pings: {e}")
-            
+                subnet_id = _select_subnet(manager)
+                print(json.dumps(manager.ping_subnet(subnet_id), indent=2, ensure_ascii=False))
             elif choice == "11":
-                print("\nSaliendo...")
-                break
-            
+                return
             else:
-                print("\nOpción inválida")
-        
-        except Exception as e:
-            print(f"\nError: {e}")
+                print("Opcion invalida.")
+        except KeyError as exc:
+            print(f"Error: {exc.args[0]}")
+        except (ValueError, FileExistsError, RuntimeError, StorageError, WireGuardError) as exc:
+            print(f"Error: {exc}")
 
 
-# Modo servidor HTTP simple
-def run_server():
-    """Inicia el servidor HTTP."""
-    from http.server import HTTPServer, BaseHTTPRequestHandler
-    port = sys.argv[2] if len(sys.argv) > 2 else 9999
-    
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            try:
-                if self.path == '/list':
-                    self._reply(200, json.dumps(WireGuardKeyManager().list_keys()))
-                elif self.path.startswith('/export/text?name='):
-                    name = self.path.split('=')[1]
-                    self._reply(200, WireGuardKeyManager().export_key_text(name), 'text/plain')
-                
-                elif self.path.startswith('/export/file?name='):          
-                    name = self.path.split('=')[1]
-                    mgr = WireGuardKeyManager()
-                    config_content = mgr.export_key_text(name)
-                    config_filename = safe_filename(name)
-                    self._reply(200, config_content, 'application/octet-stream', filename=config_filename)
-                    # Eliminar el archivo temporal después de enviarlo
-                    if os.path.exists(config_filename):
-                        os.remove(config_filename)
-                    
-                elif self.path.startswith('/export/modbase64?name='):
-                    name = self.path.split('=')[1]
-                    self._reply(200, WireGuardKeyManager().export_key_mod_base64(name), 'text/plain')
-                
-                elif self.path == '/ping/private':
-                    self._reply(200, json.dumps(WireGuardKeyManager().ping_all_private_network()))
-                
-                elif self.path == '/ping/users':
-                    self._reply(200, json.dumps(WireGuardKeyManager().ping_all_users_network()))
-                
-                else: self.send_error(404)
-            except Exception as e: self._reply(500, json.dumps({'error': str(e)}))
+def run_server(config: AppConfig, port: Optional[int] = None) -> None:
+    """Inicia el servidor web de administracion."""
+    from webAdmin import run_web_server
 
-        def do_POST(self):
-            try:
-                length = int(self.headers.get('Content-Length', 0))
-                data = json.loads(self.rfile.read(length))
-                mgr = WireGuardKeyManager()
-                
-                if self.path == '/create':
-                    self._reply(200, json.dumps(mgr.create_key(data['name'], data.get('type', 1))))
-                    
-                elif self.path == '/delete':
-                    mgr.delete_key(data['name'])
-                    self._reply(200, json.dumps({'status': 'ok'}))
-                    
-                elif self.path == '/move':
-                    mgr.move_key(data['name'], data['ip'])
-                    self._reply(200, json.dumps({'status': 'ok'}))
-                    
-                else: self.send_error(404)
-            except Exception as e: self._reply(500, json.dumps({'error': str(e)}))
-
-        def _reply(self, code, body, content_type='application/json', filename=None):
-            self.send_response(code)
-            self.send_header('Content-type', content_type)
-            if filename:
-                self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
-            self.end_headers()
-            self.wfile.write(body.encode())
-            
-        def log_message(self, format, *args): pass
-
-    print(f"Iniciando servidor en puerto {port}...")
-    try: HTTPServer(('localhost', int(port)), Handler).serve_forever()
-    except KeyboardInterrupt: pass
+    listen_port = config.web_port if port is None else port
+    if not 1 <= listen_port <= 65535:
+        raise ValueError("El puerto del servidor debe estar entre 1 y 65535")
+    run_web_server(
+        manager_factory=lambda: WireGuardKeyManager(config),
+        safe_filename_func=safe_filename,
+        config=config,
+        port=listen_port,
+    )
 
 
+def main(argv: Optional[list[str]] = None) -> int:
+    """Procesa la CLI y ejecuta el modo solicitado."""
+    try:
+        config = load_config()
+    except ValueError as exc:
+        print(f"Error de configuracion: {exc}", file=sys.stderr)
+        return 2
 
-# Programa principal
-def main():
-    if len(sys.argv) > 1 and sys.argv[1] == '--server':
-        run_server()
-    else:
-        interactive_menu()
+    parser = argparse.ArgumentParser(description="Gestor de subredes WireGuard")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--server",
+        nargs="?",
+        const=config.web_port,
+        type=int,
+        metavar="PUERTO",
+        help="inicia el panel web y la API",
+    )
+    mode.add_argument("--migrate", action="store_true", help="migra la base antigua")
+    parser.add_argument("--yes", action="store_true", help="confirma la migracion")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.migrate:
+            result = migrate_legacy_database(config, assume_yes=args.yes)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        if args.server is not None:
+            run_server(config, args.server)
+            return 0
+        interactive_menu(config)
+        return 0
+    except LegacyDatabaseError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 3
+    except (StorageError, WireGuardError, ValueError, RuntimeError, FileExistsError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
