@@ -41,6 +41,7 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
         "admin": _read_asset(web_dir / "admin.html"),
         "style": _read_asset(web_dir / "style.css"),
         "app": _read_asset(web_dir / "app.js"),
+        "icon": _read_asset(web_dir / "wireguard-icon.svg"),
     }
     sessions: dict[str, dict[str, Any]] = {}
     sessions_lock = RLock()
@@ -64,11 +65,13 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
             parsed = urlparse(self.path)
             path = parsed.path
 
-            if path in ("/style.css", "/app.js"):
+            if path in ("/style.css", "/app.js", "/wireguard-icon.svg"):
                 if path == "/style.css":
                     self._send(200, templates["style"], "text/css; charset=utf-8")
-                else:
+                elif path == "/app.js":
                     self._send(200, templates["app"], "application/javascript; charset=utf-8")
+                else:
+                    self._send(200, templates["icon"], "image/svg+xml; charset=utf-8")
                 return
             if path in ("/", "/index.html"):
                 token = self._session_token()
@@ -197,8 +200,16 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                     manager.delete_subnet(data.get("subnet_id", ""))
                     self._json(200, {"status": "ok"})
                     return
+                if path == "/api/subnets/start":
+                    manager.start_subnet(data.get("subnet_id", ""))
+                    self._json(200, {"status": "ok"})
+                    return
+                if path == "/api/subnets/stop":
+                    manager.stop_subnet(data.get("subnet_id", ""))
+                    self._json(200, {"status": "ok"})
+                    return
                 if path == "/api/peers/create":
-                    result = manager.create_peer(data.get("name", ""), data.get("subnet_id", ""))
+                    result = manager.create_peer(data.get("name", ""), data.get("subnet_id", ""), data.get("ip") or None, data.get("localip") or None)
                     self._json(201, result)
                     return
                 if path == "/api/peers/delete":

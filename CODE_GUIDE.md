@@ -130,8 +130,8 @@ root.
 
 ## Crear y eliminar peers
 
-`create_peer()` genera un par de claves cliente, busca la primera IP libre y
-ejecuta:
+`create_peer()` valida la IP solicitada o busca la primera libre, genera un par
+de claves cliente y ejecuta:
 
 ```text
 wg set wgX peer <publica> allowed-ips <ip>/32
@@ -147,6 +147,17 @@ que WireGuard confirma la eliminacion.
 Los peers se identifican por nombre globalmente unico. Si se quiere cambiar a
 IDs independientes, deben actualizarse API, UI, exportaciones y migracion de
 forma coordinada.
+
+El panel siempre crea el peer en la subred seleccionada. Para una IP manual,
+la interfaz bloquea los tres primeros octetos y solo envia una direccion
+completa despues de validar el ultimo; el gestor vuelve a validarla contra el
+CIDR, las direcciones reservadas y los peers existentes.
+
+## Encender y apagar subredes
+
+`start_subnet()` y `stop_subnet()` resuelven la interfaz desde un `subnet_id`
+registrado. La API nunca acepta un nombre de unidad systemd arbitrario. El
+estado activo no se guarda en el JSON: systemd sigue siendo su fuente real.
 
 ## Mover peers
 

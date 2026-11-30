@@ -286,6 +286,9 @@ el inicio de sesion del panel; para automatizaciones se recomienda Bearer.
 {"subnet_id": "casa"}
 ```
 
+`POST /api/subnets/start` y `POST /api/subnets/stop` reciben el mismo cuerpo y
+encienden o apagan la interfaz y su unidad systemd.
+
 ### Peers
 
 `GET /api/peers` lista todos los peers sin sus claves privadas.
@@ -295,8 +298,11 @@ el inicio de sesion del panel; para automatizaciones se recomienda Bearer.
 `POST /api/peers/create`:
 
 ```json
-{"name": "portatil", "subnet_id": "casa"}
+{"name": "portatil", "subnet_id": "casa", "ip": "10.20.0.25", "localip": "192.168.1.25"}
 ```
+
+`ip` es opcional al crear. Si se omite, se asigna la primera direccion libre.
+`localip` tambien es opcional y representa la IP del dispositivo en su red local.
 
 `POST /api/peers/move`:
 
@@ -304,7 +310,8 @@ el inicio de sesion del panel; para automatizaciones se recomienda Bearer.
 {"name": "portatil", "subnet_id": "iot", "ip": "10.30.0.20"}
 ```
 
-`ip` es opcional. Si se omite al cambiar de red, se asigna la primera libre.
+`ip` tambien es opcional al mover. Si se omite al cambiar de red, se asigna la
+primera libre.
 
 `POST /api/peers/delete`:
 

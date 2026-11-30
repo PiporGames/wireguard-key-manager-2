@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>__APP_NAME__</title>
+  <link rel="icon" href="/wireguard-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <script>
     window.WG_ADMIN = Object.freeze({ csrfToken: __CSRF_TOKEN__ });
@@ -22,9 +23,7 @@
   <div class="page-shell">
     <header class="topbar">
       <a class="brand" href="/" aria-label="Inicio">
-        <span class="brand-mark small" aria-hidden="true">
-          <span></span><span></span><span></span>
-        </span>
+        <img class="brand-icon small" src="/wireguard-icon.svg" alt="">
         <span>
           <span class="eyebrow">WIREGUARD CONTROL</span>
           <strong>__APP_NAME__</strong>
@@ -203,8 +202,22 @@
           <small>Letras, numeros, guion y guion bajo.</small>
         </div>
         <div class="field">
-          <label for="peer-subnet">Subred</label>
-          <select id="peer-subnet" required></select>
+          <label for="peer-subnet-name">Subred seleccionada</label>
+          <input id="peer-subnet-name" readonly>
+          <input id="peer-subnet" type="hidden">
+        </div>
+        <div class="field">
+          <label for="peer-ip-octet">IP personalizada (opcional)</label>
+          <div class="ip-octet-control">
+            <span id="peer-ip-prefix" class="ip-prefix"></span>
+            <input id="peer-ip-octet" class="ip-octet" type="number" inputmode="numeric" min="0" max="255" step="1" placeholder="auto" aria-describedby="peer-ip-prefix">
+          </div>
+          <small>Dejala vacia para asignar la siguiente IP libre.</small>
+        </div>
+        <div class="field">
+          <label for="peer-local-ip">IP local (opcional)</label>
+          <input id="peer-local-ip" inputmode="decimal" placeholder="192.168.1.25">
+          <small>Se usara para el diagnostico de conectividad local.</small>
         </div>
       </div>
       <div class="modal-actions">
@@ -233,8 +246,11 @@
           <select id="move-subnet" required></select>
         </div>
         <div class="field">
-          <label for="move-ip">Nueva IP (opcional)</label>
-          <input id="move-ip" inputmode="decimal" placeholder="Asignacion automatica">
+          <label for="move-ip-octet">Nueva IP (opcional)</label>
+          <div class="ip-octet-control">
+            <span id="move-ip-prefix" class="ip-prefix"></span>
+            <input id="move-ip-octet" class="ip-octet" type="number" inputmode="numeric" min="0" max="255" step="1" placeholder="auto" aria-describedby="move-ip-prefix">
+          </div>
           <small>Si se deja vacia, se conserva o asigna la siguiente libre.</small>
         </div>
       </div>

@@ -62,11 +62,16 @@
       "peer-form",
       "peer-name",
       "peer-subnet",
+      "peer-subnet-name",
+      "peer-ip-prefix",
+      "peer-ip-octet",
+      "peer-local-ip",
       "move-dialog",
       "move-form",
       "move-name",
       "move-subnet",
-      "move-ip",
+      "move-ip-prefix",
+      "move-ip-octet",
       "config-dialog",
       "config-title",
       "config-output",
@@ -106,6 +111,7 @@
     elements["peer-form"].addEventListener("submit", createPeer);
     elements["peers-body"].addEventListener("click", handlePeerAction);
     elements["move-form"].addEventListener("submit", movePeer);
+    elements["move-subnet"].addEventListener("change", updateMoveIpPrefix);
 
     // Copia la configuracion de forma asincrona y controla el estado del boton.
     elements["copy-config"].addEventListener("click", (event) => {
@@ -167,18 +173,27 @@
     renderSubnets();
     renderSubnetDetail();
     renderStats();
-    elements["create-peer"].disabled = state.subnets.length === 0;
+    const selectedSubnet = getSubnet(state.selectedSubnetId);
+    elements["create-peer"].disabled = !selectedSubnet || !selectedSubnet.active;
   }
 
-  // Carga la lista completa de peers y descarta respuestas obsoletas.
+  // Carga los peers de la subred seleccionada y descarta respuestas obsoletas.
   async function loadPeers() {
     const requestId = ++state.peerRequest;
+    const subnetId = state.selectedSubnetId;
     elements["peers-loading"].hidden = false;
     elements["peers-empty"].hidden = true;
     elements["peers-table-wrap"].hidden = true;
 
+    if (!subnetId) {
+      state.peers = [];
+      elements["peers-loading"].hidden = true;
+      renderPeers();
+      return;
+    }
+
     try {
-      const payload = await apiJson("/api/peers");
+      const payload = await apiJson(`/api/peers?subnet_id=${encodeURIComponent(subnetId)}`);
       if (!Array.isArray(payload)) {
         throw new Error("La API devolvio una lista de peers invalida.");
       }
@@ -262,6 +277,8 @@
       : '<span class="tag">Ninguno</span>';
     const statusClass = subnet.active ? "active" : "inactive";
     const statusText = subnet.active ? "Activa" : "Inactiva";
+    const lifecycleAction = subnet.active ? "stop" : "start";
+    const lifecycleText = subnet.active ? "Apagar" : "Encender";
 
     elements["subnet-detail"].innerHTML = `
       <div class="detail-top">
@@ -274,7 +291,8 @@
           <p class="detail-subtitle">${escapeHtml(subnet.id)} / ${escapeHtml(subnet.cidr)}</p>
         </div>
         <div class="detail-actions">
-          <button class="button secondary compact" type="button" data-subnet-action="ping">Ping</button>
+          <button class="button ${subnet.active ? "danger" : "primary"} compact" type="button" data-subnet-action="${lifecycleAction}">${lifecycleText}</button>
+          <button class="button secondary compact" type="button" data-subnet-action="ping"${subnet.active ? "" : " disabled"}>Ping</button>
           <button class="button secondary compact" type="button" data-subnet-action="edit">Editar</button>
           <button class="button danger compact" type="button" data-subnet-action="delete">Eliminar</button>
         </div>
@@ -330,6 +348,8 @@
     state.selectedSubnetId = button.dataset.subnetId;
     renderSubnets();
     renderSubnetDetail();
+    const subnet = getSubnet(state.selectedSubnetId);
+    elements["create-peer"].disabled = !subnet || !subnet.active;
     loadPeers().catch(reportError);
   }
 
@@ -346,7 +366,22 @@
     } else if (button.dataset.subnetAction === "ping") {
       // Ejecuta el ping manteniendo bloqueado el boton durante la operacion.
       runBusy(button, () => runPing(subnet.id));
+    } else if (button.dataset.subnetAction === "start" || button.dataset.subnetAction === "stop") {
+      changeSubnetState(button, subnet, button.dataset.subnetAction);
     }
+  }
+
+  // Enciende o apaga la interfaz asociada a una subred.
+  function changeSubnetState(button, subnet, action) {
+    if (action === "stop" && !window.confirm(`Apagar la subred "${subnet.name}"? Sus peers quedaran sin conexion.`)) return;
+    runBusy(button, async () => {
+      await apiJson(`/api/subnets/${action}`, {
+        method: "POST",
+        body: { subnet_id: subnet.id },
+      });
+      await refreshAll(subnet.id);
+      showToast(action === "start" ? "Subred encendida." : "Subred apagada.", "success");
+    });
   }
 
   // Creacion, edicion y borrado de subredes
@@ -474,15 +509,19 @@
 
   // Prepara y abre el formulario para registrar un peer.
   function openPeerForm() {
-    if (state.subnets.length === 0) {
-      showToast("Crea una subred antes de registrar peers.", "error");
+    const subnet = getSubnet(state.selectedSubnetId);
+    if (!subnet) {
+      showToast("Selecciona una subred antes de registrar peers.", "error");
+      return;
+    }
+    if (!subnet.active) {
+      showToast("Enciende la subred antes de registrar peers.", "error");
       return;
     }
     elements["peer-form"].reset();
-    fillSubnetSelect(
-      elements["peer-subnet"],
-      state.selectedSubnetId || state.subnets[0].id,
-    );
+    elements["peer-subnet"].value = subnet.id;
+    elements["peer-subnet-name"].value = `${subnet.name} (${subnet.cidr})`;
+    elements["peer-ip-prefix"].textContent = subnetIpPrefix(subnet);
     openDialog(elements["peer-dialog"]);
     // Enfoca el nombre cuando el dialogo ya esta visible.
     window.setTimeout(() => elements["peer-name"].focus(), 0);
@@ -498,6 +537,10 @@
         name: elements["peer-name"].value.trim(),
         subnet_id: elements["peer-subnet"].value,
       };
+      const ip = composeIp(elements["peer-ip-prefix"].textContent, elements["peer-ip-octet"].value);
+      if (ip) body.ip = ip;
+      const localIp = elements["peer-local-ip"].value.trim();
+      if (localIp) body.localip = localIp;
       const result = await apiJson("/api/peers/create", { method: "POST", body });
       closeDialog("peer-dialog");
       state.selectedSubnetId = body.subnet_id;
@@ -578,9 +621,16 @@
   // Prepara y abre el formulario para mover un peer.
   function openMoveForm(peer) {
     elements["move-name"].value = peer.name;
-    elements["move-ip"].value = "";
+    elements["move-ip-octet"].value = "";
     fillSubnetSelect(elements["move-subnet"], peer.subnet_id);
+    updateMoveIpPrefix();
     openDialog(elements["move-dialog"]);
+  }
+
+  // Sincroniza el prefijo bloqueado con la subred de destino.
+  function updateMoveIpPrefix() {
+    const subnet = getSubnet(elements["move-subnet"].value);
+    elements["move-ip-prefix"].textContent = subnet ? subnetIpPrefix(subnet) : "";
   }
 
   // Procesa el traslado de un peer a otra subred.
@@ -593,7 +643,7 @@
         name: elements["move-name"].value,
         subnet_id: elements["move-subnet"].value,
       };
-      const ip = elements["move-ip"].value.trim();
+      const ip = composeIp(elements["move-ip-prefix"].textContent, elements["move-ip-octet"].value);
       if (ip) body.ip = ip;
       const result = await apiJson("/api/peers/move", { method: "POST", body });
       closeDialog("move-dialog");
@@ -691,6 +741,21 @@
     });
     select.replaceChildren(fragment);
     if (selectedId && getSubnet(selectedId)) select.value = selectedId;
+  }
+
+  // Obtiene los tres primeros octetos usados como prefijo fijo en el panel.
+  function subnetIpPrefix(subnet) {
+    return `${String(subnet.server_ip).split(".").slice(0, 3).join(".")}.`;
+  }
+
+  // Une el prefijo bloqueado con un ultimo octeto opcional y validado.
+  function composeIp(prefix, rawOctet) {
+    const value = String(rawOctet || "").trim();
+    if (!value) return null;
+    if (!/^\d{1,3}$/.test(value) || Number(value) > 255) {
+      throw new Error("El ultimo octeto debe ser un numero entre 0 y 255.");
+    }
+    return `${prefix}${Number(value)}`;
   }
 
   // Separa, normaliza y elimina duplicados de una lista de CIDR.
@@ -947,18 +1012,28 @@
   async function copyText(text) {
     if (!text) throw new Error("No hay contenido para copiar.");
     if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return;
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch (error) {
+        // Continua con la alternativa para permisos o contextos restringidos.
+      }
     }
+
+    // Usa una seleccion temporal cuando Clipboard API no esta disponible.
     const area = document.createElement("textarea");
     area.value = text;
     area.setAttribute("readonly", "");
     area.style.position = "fixed";
-    area.style.opacity = "0";
+    area.style.top = "0";
+    area.style.left = "-9999px";
     document.body.appendChild(area);
+    const activeElement = document.activeElement;
     area.select();
+    area.setSelectionRange(0, area.value.length);
     const copied = document.execCommand("copy");
     area.remove();
+    if (activeElement && typeof activeElement.focus === "function") activeElement.focus();
     if (!copied) throw new Error("El navegador no permitio copiar el contenido.");
   }
 

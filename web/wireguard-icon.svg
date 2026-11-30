@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">WireGuard Control</title>
+  <defs>
+    <linearGradient id="shield" x1="10" y1="8" x2="54" y2="56" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#43c4b1"/>
+      <stop offset="1" stop-color="#087f73"/>
+    </linearGradient>
+  </defs>
+  <path fill="#10262c" d="M32 2 57 12v17c0 15.7-9.8 26.7-25 33C16.8 55.7 7 44.7 7 29V12L32 2Z"/>
+  <path fill="url(#shield)" d="M32 7.4 52 15v14c0 12.4-7.3 21.6-20 27.4C19.3 50.6 12 41.4 12 29V15l20-7.6Z"/>
+  <path fill="#f2f8f8" d="M18 21h7l3.4 17.2L32 27l3.6 11.2L39 21h7l-6.2 25h-7L32 42.7 31.2 46h-7L18 21Z"/>
+  <circle cx="32" cy="17" r="3" fill="#10262c"/>
+</svg>

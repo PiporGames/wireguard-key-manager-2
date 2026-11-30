@@ -171,6 +171,16 @@ class WireGuardKeyManager:
                 subnet["active"] = self.system.interface_is_active(subnet["interface"])
         return result
 
+    def start_subnet(self, subnet_id: str) -> None:
+        """Habilita e inicia la interfaz de una subred registrada."""
+        subnet = find_subnet(self.data, subnet_id)
+        self.system.start_interface(subnet["interface"])
+
+    def stop_subnet(self, subnet_id: str) -> None:
+        """Detiene y deshabilita la interfaz de una subred registrada."""
+        subnet = find_subnet(self.data, subnet_id)
+        self.system.stop_interface(subnet["interface"])
+
     def create_subnet(self, name: str, cidr: str, endpoint_host: str = "", dns: str = "", allowed_subnet_ids: Any = None, extra_allowed_ips: Any = None) -> dict[str, Any]:
         """Crea y persiste una subred con su interfaz WireGuard."""
         name = sanitize_subnet_name(name, self.config.max_name_length)
@@ -307,13 +317,14 @@ class WireGuardKeyManager:
         name = normalize_peer_lookup(name)
         return str(find_peer(self.data, name)["private_key"])
 
-    def create_peer(self, name: str, subnet_id: str) -> dict[str, Any]:
+    def create_peer(self, name: str, subnet_id: str, ip: Optional[str] = None, localip: Optional[str] = None) -> dict[str, Any]:
         """Crea y registra un peer en una subred."""
         name = sanitize_peer_name(name, self.config.max_name_length)
         if any(peer["name"] == name for peer in self.data["keys"]):
             raise FileExistsError(f"Ya existe un peer llamado '{name}'")
         subnet = find_subnet(self.data, subnet_id)
-        ip = self._next_available_ip(subnet)
+        ip = self._validate_peer_ip(subnet, ip) if ip else self._next_available_ip(subnet)
+        localip = _validate_ipv4(localip, "localip") if localip else None
         private_key, public_key = self.system.generate_keypair()
         peer = {
             "name": name,
@@ -322,6 +333,8 @@ class WireGuardKeyManager:
             "ip": ip,
             "subnet_id": subnet_id,
         }
+        if localip:
+            peer["localip"] = localip
 
         self.system.set_peer(subnet["interface"], public_key, ip)
         self.data["keys"].append(peer)
@@ -520,13 +533,16 @@ class WireGuardKeyManager:
     def _peer_result(self, peer: dict[str, Any]) -> dict[str, Any]:
         """Prepara los datos publicos de un peer para devolverlos."""
         subnet = find_subnet(self.data, peer["subnet_id"])
-        return {
+        result = {
             "name": peer["name"],
             "public_key": peer["public_key"],
             "ip": peer["ip"],
             "subnet_id": peer["subnet_id"],
             "subnet_name": subnet["name"],
         }
+        if peer.get("localip"):
+            result["localip"] = peer["localip"]
+        return result
 
     def _unique_subnet_id(self, initial_id: str) -> str:
         """Obtiene un identificador de subred que no este en uso."""
