@@ -8,11 +8,12 @@ import binascii
 import json
 import os
 import re
-import shutil
 import tempfile
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Any, Optional
+
+from config import validate_endpoint_host
 
 
 CURRENT_VERSION = 2
@@ -24,16 +25,12 @@ class StorageError(RuntimeError):
     """Error al leer, validar o escribir la base de datos."""
 
 
-class LegacyDatabaseError(StorageError):
-    """La base utiliza el formato anterior y necesita migracion."""
-
-
 def empty_database() -> dict[str, Any]:
     """Crea una base de datos vacia con la version actual."""
     return {"version": CURRENT_VERSION, "subnets": [], "keys": []}
 
 
-# Lectura, escritura atomica y copias de seguridad
+# Lectura, escritura atomica y recuperacion
 
 class JsonStorage:
     """Lee y guarda la base con reemplazo atomico."""
@@ -42,35 +39,31 @@ class JsonStorage:
         """Inicializa el almacenamiento para la ruta indicada."""
         self.path = Path(path)
 
-    def load_raw(self) -> dict[str, Any]:
-        """Carga la base de datos sin validar su estructura."""
-        if not self.path.exists():
-            return empty_database()
-        try:
-            with self.path.open("r", encoding="utf-8") as database_file:
-                data = json.load(database_file)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise StorageError(f"No se pudo leer {self.path}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise StorageError("La raiz de la base de datos debe ser un objeto JSON")
-        return data
+    def initialize(self) -> None:
+        """Crea una base vacia solo si todavia no existe."""
+        self.save(empty_database(), create=True)
 
     def load(self) -> dict[str, Any]:
         """Carga y valida la base de datos actual."""
-        data = self.load_raw()
-        if is_legacy_database(data):
-            raise LegacyDatabaseError("La base de datos usa el formato anterior. Ejecute keyManager.py --migrate")
-        if "version" not in data:
-            raise StorageError("La base sin version no coincide con el formato antiguo")
+        try:
+            with self.path.open("r", encoding="utf-8") as database_file:
+                data = json.load(database_file)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise StorageError(f"No se pudo leer {self.path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise StorageError("La raiz de la base de datos debe ser un objeto JSON")
         validate_database(data)
         return data
 
-    def save(self, data: dict[str, Any]) -> None:
+    def save(self, data: dict[str, Any], *, create: bool = False) -> None:
         """Valida y guarda la base de datos de forma atomica."""
         validate_database(data)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         temp_name: Optional[str] = None
         try:
+            if create:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            elif not self.path.is_file():
+                raise FileNotFoundError(self.path)
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
@@ -85,8 +78,10 @@ class JsonStorage:
                 temp_file.flush()
                 os.fsync(temp_file.fileno())
             _restrict_permissions(Path(temp_name))
-            os.replace(temp_name, self.path)
-            _restrict_permissions(self.path)
+            if create:
+                os.link(temp_name, self.path)
+            else:
+                os.replace(temp_name, self.path)
         except OSError as exc:
             raise StorageError(f"No se pudo guardar {self.path}: {exc}") from exc
         finally:
@@ -96,15 +91,27 @@ class JsonStorage:
                 except OSError:
                     pass
 
-    def backup_to(self, directory: Path) -> Optional[Path]:
-        """Copia la base de datos al directorio de respaldo."""
-        if not self.path.exists():
-            return None
-        directory.mkdir(parents=True, exist_ok=True)
-        destination = directory / self.path.name
-        shutil.copy2(self.path, destination)
-        _restrict_permissions(destination)
-        return destination
+    @property
+    def pending_path(self) -> Path:
+        """Ruta del aviso de una operacion entre dos archivos."""
+        return self.path.with_name(f"{self.path.name}.pending")
+
+    def mark_pending(self, interfaces: tuple[str, ...]) -> None:
+        """Deja una marca persistente antes de modificar WireGuard."""
+        with self.pending_path.open("x", encoding="utf-8") as marker:
+            marker.write("\n".join(interfaces) + "\n")
+            marker.flush()
+            os.fsync(marker.fileno())
+        sync_directory(self.path.parent)
+
+
+def sync_directory(path: Path) -> None:
+    """Persiste las altas, reemplazos y bajas del directorio en Linux."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _restrict_permissions(path: Path) -> None:
@@ -193,8 +200,12 @@ def validate_database(data: dict[str, Any]) -> None:
             if network.overlaps(existing_network):
                 raise StorageError(f"La red {network} se solapa con {existing_network}")
 
-        if not _is_endpoint_host(subnet["endpoint_host"]):
-            raise StorageError(f"Endpoint invalido en la subred {subnet_id}")
+        try:
+            host = validate_endpoint_host(subnet["endpoint_host"], "Endpoint")
+            if host != subnet["endpoint_host"]:
+                raise ValueError("Endpoint no normalizado")
+        except ValueError as exc:
+            raise StorageError(f"Endpoint invalido en la subred {subnet_id}") from exc
         if not isinstance(subnet["dns"], str):
             raise StorageError(f"DNS invalido en la subred {subnet_id}")
         try:
@@ -304,42 +315,7 @@ def _is_wireguard_key(value: Any) -> bool:
     return len(decoded) == 32
 
 
-def _is_endpoint_host(value: Any) -> bool:
-    """Comprueba si un valor es un host de endpoint valido."""
-    if not isinstance(value, str) or not value or ":" in value or "://" in value:
-        return False
-    try:
-        address = ip_address(value)
-    except ValueError:
-        if re.fullmatch(r"[0-9.]+", value):
-            return False
-        return len(value) <= 253 and all(label and len(label) <= 63 and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label) for label in value.split("."))
-    return address.version == 4
-
-
-# Deteccion del formato antiguo y busquedas de entidades
-
-def is_legacy_database(data: dict[str, Any]) -> bool:
-    """Reconoce exclusivamente la estructura conocida anterior a version 2."""
-    if set(data) != {"keys"} or not isinstance(data.get("keys"), list):
-        return False
-    allowed_fields = {
-        "name",
-        "private_key",
-        "public_key",
-        "ip",
-        "network_type",
-        "localip",
-    }
-    required_fields = {"name", "private_key", "public_key", "ip"}
-    for peer in data["keys"]:
-        if not isinstance(peer, dict):
-            return False
-        if not required_fields.issubset(peer) or not set(peer).issubset(allowed_fields):
-            return False
-    return True
-
-
+# Busquedas de entidades
 def find_subnet(data: dict[str, Any], subnet_id: str) -> dict[str, Any]:
     """Busca una subred por su identificador."""
     for subnet in data["subnets"]:

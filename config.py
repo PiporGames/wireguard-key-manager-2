@@ -79,22 +79,10 @@ def _resolve_path(value: str, base_dir: Path = BASE_DIR) -> Path:
     return path if path.is_absolute() else base_dir / path
 
 
-def _split_endpoint(endpoint: str, fallback_port: int) -> tuple[str, int]:
-    """Separa el host y el puerto de un endpoint."""
-    host, separator, raw_port = endpoint.strip().rpartition(":")
-    if separator and host:
-        try:
-            port = int(raw_port)
-        except ValueError as exc:
-            raise ValueError("WIREGUARD_ENDPOINT contiene un puerto invalido") from exc
-        if 1 <= port <= 65535:
-            return host, port
-        raise ValueError("El puerto de WIREGUARD_ENDPOINT debe estar entre 1 y 65535")
-    return endpoint.strip(), fallback_port
-
-
-def _validate_endpoint_host(host: str, variable: str) -> str:
+def validate_endpoint_host(host: str, variable: str) -> str:
     """Valida el host configurado para un endpoint."""
+    if not isinstance(host, str):
+        raise ValueError(f"{variable} debe contener solo un dominio o direccion IPv4")
     host = host.strip()
     if not host or "://" in host or ":" in host:
         raise ValueError(f"{variable} debe contener solo un dominio o direccion IPv4")
@@ -150,45 +138,35 @@ class AppConfig:
     web_api_secret: str
     web_app_name: str
     web_cookie_secure: bool
-    legacy_dns: str
 
 
 def load_config(env_path: Optional[Path] = None) -> AppConfig:
     """Carga .env y devuelve una configuracion validada."""
     load_env_file(env_path)
 
-    configured_host = os.getenv("WG_DEFAULT_ENDPOINT_HOST")
-    configured_port = os.getenv("WG_BASE_PORT")
-    legacy_host = "vpn.example.com"
-    legacy_port = 51820
-    if configured_host is None or configured_port is None:
-        legacy_endpoint = os.getenv("WIREGUARD_ENDPOINT", "vpn.example.com:51820").strip()
-        if configured_host is None and configured_port is not None:
-            host, separator, _ = legacy_endpoint.rpartition(":")
-            legacy_host = host if separator and host else legacy_endpoint
-        else:
-            parsed_host, parsed_port = _split_endpoint(legacy_endpoint, 51820)
-            if configured_host is None:
-                legacy_host = parsed_host
-            if configured_port is None:
-                legacy_port = parsed_port
-    base_port = _env_int("WG_BASE_PORT", legacy_port, 1, 65535)
+    wg_config_dir = Path("/etc/wireguard")
+    configured_dir = _resolve_path(os.getenv("WG_CONFIG_DIR", str(wg_config_dir)))
+    if configured_dir.resolve() != wg_config_dir.resolve():
+        raise ValueError("wg-quick@ requiere /etc/wireguard; retire WG_CONFIG_DIR de la configuracion")
+    base_port = _env_int("WG_BASE_PORT", 51820, 1, 65535)
     interface_prefix = os.getenv("WG_INTERFACE_PREFIX", "wg").strip()
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,11}", interface_prefix):
         raise ValueError("WG_INTERFACE_PREFIX debe empezar por una letra y tener hasta 12 caracteres")
 
-    endpoint_host = _validate_endpoint_host(
-        os.getenv("WG_DEFAULT_ENDPOINT_HOST", legacy_host),
+    endpoint_host = validate_endpoint_host(
+        os.getenv("WG_DEFAULT_ENDPOINT_HOST", "vpn.example.com"),
         "WG_DEFAULT_ENDPOINT_HOST",
     )
 
-    legacy_dns = os.getenv("DNS_SERVER", "10.1.1.1").strip()
     default_dns = _validate_optional_dns(os.getenv("WG_DEFAULT_DNS", ""))
+    api_secret = os.getenv("WEB_API_SECRET", "")
+    if api_secret and not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", api_secret):
+        raise ValueError("WEB_API_SECRET debe ser un token Bearer ASCII valido")
 
     return AppConfig(
         base_dir=BASE_DIR,
         db_path=_resolve_path(os.getenv("KEYS_DB_FILE", "keys_database.json")),
-        wg_config_dir=_resolve_path(os.getenv("WG_CONFIG_DIR", "/etc/wireguard")),
+        wg_config_dir=wg_config_dir,
         wg_interface_prefix=interface_prefix,
         wg_base_port=base_port,
         default_endpoint_host=endpoint_host,
@@ -199,8 +177,7 @@ def load_config(env_path: Optional[Path] = None) -> AppConfig:
         web_host=os.getenv("WEB_HOST", "localhost").strip() or "localhost",
         web_port=_env_int("WEB_PORT", 9999, 1, 65535),
         web_admin_password=os.getenv("WEB_ADMIN_PASSWORD", ""),
-        web_api_secret=os.getenv("WEB_API_SECRET", ""),
+        web_api_secret=api_secret,
         web_app_name=os.getenv("WEB_APP_NAME", "Panel de WireGuard").strip() or "Panel de WireGuard",
         web_cookie_secure=_env_bool("WEB_COOKIE_SECURE"),
-        legacy_dns=legacy_dns,
     )

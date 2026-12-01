@@ -198,7 +198,7 @@
       <div class="form-stack">
         <div class="field">
           <label for="peer-name">Nombre</label>
-          <input id="peer-name" maxlength="__MAX_NAME_LENGTH__" pattern="[A-Za-z0-9_-]+" placeholder="portatil-ana" required>
+          <input id="peer-name" maxlength="__MAX_NAME_LENGTH__" pattern="[A-Za-z0-9_\-]+" placeholder="portatil-ana" required>
           <small>Letras, numeros, guion y guion bajo.</small>
         </div>
         <div class="field">
@@ -207,11 +207,8 @@
           <input id="peer-subnet" type="hidden">
         </div>
         <div class="field">
-          <label for="peer-ip-octet">IP personalizada (opcional)</label>
-          <div class="ip-octet-control">
-            <span id="peer-ip-prefix" class="ip-prefix"></span>
-            <input id="peer-ip-octet" class="ip-octet" type="number" inputmode="numeric" min="0" max="255" step="1" placeholder="auto" aria-describedby="peer-ip-prefix">
-          </div>
+          <label for="peer-ip">IP WireGuard (opcional)</label>
+          <input id="peer-ip" inputmode="decimal" placeholder="10.20.1.25">
           <small>Dejala vacia para asignar la siguiente IP libre.</small>
         </div>
         <div class="field">
@@ -227,36 +224,39 @@
     </form>
   </dialog>
 
-  <dialog id="move-dialog" class="modal narrow">
-    <form id="move-form">
+  <dialog id="edit-peer-dialog" class="modal narrow" aria-labelledby="edit-peer-title">
+    <form id="edit-peer-form">
       <div class="modal-heading">
         <div>
-          <p class="eyebrow">REASIGNAR</p>
-          <h2>Mover peer</h2>
+          <p class="eyebrow">CLIENTE</p>
+          <h2 id="edit-peer-title">Editar peer</h2>
         </div>
-        <button class="icon-button" type="button" data-close-dialog="move-dialog" aria-label="Cerrar">x</button>
+        <button class="icon-button" type="button" data-close-dialog="edit-peer-dialog" aria-label="Cerrar">x</button>
       </div>
+      <input id="edit-peer-original-name" type="hidden">
       <div class="form-stack">
         <div class="field">
-          <label for="move-name">Peer</label>
-          <input id="move-name" readonly>
+          <label for="edit-peer-name">Nombre</label>
+          <input id="edit-peer-name" pattern="[A-Za-z0-9_\-]+" required>
         </div>
         <div class="field">
-          <label for="move-subnet">Subred de destino</label>
-          <select id="move-subnet" required></select>
+          <label for="edit-peer-subnet">Subred</label>
+          <select id="edit-peer-subnet" required></select>
         </div>
         <div class="field">
-          <label for="move-ip-octet">Nueva IP (opcional)</label>
-          <div class="ip-octet-control">
-            <span id="move-ip-prefix" class="ip-prefix"></span>
-            <input id="move-ip-octet" class="ip-octet" type="number" inputmode="numeric" min="0" max="255" step="1" placeholder="auto" aria-describedby="move-ip-prefix">
-          </div>
+          <label for="edit-peer-ip">IP WireGuard (opcional)</label>
+          <input id="edit-peer-ip" inputmode="decimal">
           <small>Si se deja vacia, se conserva o asigna la siguiente libre.</small>
+        </div>
+        <div class="field">
+          <label for="edit-peer-local-ip">IP local (opcional)</label>
+          <input id="edit-peer-local-ip" inputmode="decimal" placeholder="192.168.1.25">
+          <small>Dejala vacia para quitarla del diagnostico.</small>
         </div>
       </div>
       <div class="modal-actions">
-        <button class="button secondary" type="button" data-close-dialog="move-dialog">Cancelar</button>
-        <button class="button primary" type="submit">Aplicar cambio</button>
+        <button class="button secondary" type="button" data-close-dialog="edit-peer-dialog">Cancelar</button>
+        <button class="button primary" type="submit">Guardar cambios</button>
       </div>
     </form>
   </dialog>

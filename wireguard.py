@@ -5,12 +5,11 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from ipaddress import ip_network
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
 from config import AppConfig
 
@@ -30,7 +29,7 @@ class WireGuardSystem:
 
     # Ejecucion de procesos y gestion de claves
 
-    def _run(self, args: list[str], *, input_text: Optional[str] = None, check: bool = True, timeout: Optional[float] = None) -> subprocess.CompletedProcess[str]:
+    def _run(self, args: list[str], *, input_text: Optional[str] = None, check: bool = True, timeout: Optional[float] = None, private: bool = False) -> subprocess.CompletedProcess[str]:
         """Ejecuta un comando del sistema y controla sus errores."""
         try:
             result = subprocess.run(
@@ -49,7 +48,7 @@ class WireGuardSystem:
             raise WireGuardError(f"No se pudo ejecutar '{args[0]}': {exc}") from exc
 
         if check and result.returncode != 0:
-            detail = (result.stderr or result.stdout).strip()
+            detail = "" if private or input_text is not None else (result.stderr or result.stdout).strip()
             message = f"Fallo al ejecutar {' '.join(args[:2])}"
             if detail:
                 message = f"{message}: {detail}"
@@ -64,10 +63,6 @@ class WireGuardSystem:
             raise WireGuardError("WireGuard genero un par de claves vacio")
         return private_key, public_key
 
-    def derive_public_key(self, private_key: str) -> str:
-        """Deriva la clave publica de una clave privada."""
-        return self._run(["wg", "pubkey"], input_text=private_key).stdout.strip()
-
     # Archivos de configuracion WireGuard
 
     def config_path(self, interface: str) -> Path:
@@ -79,7 +74,7 @@ class WireGuardSystem:
         try:
             path.relative_to(base)
         except ValueError as exc:
-            raise WireGuardError("La configuracion queda fuera de WG_CONFIG_DIR") from exc
+            raise WireGuardError("La configuracion queda fuera de /etc/wireguard") from exc
         return path
 
     def config_exists(self, interface: str) -> bool:
@@ -252,101 +247,64 @@ class WireGuardSystem:
         if result.returncode == 0:
             return True
         detail = f"{result.stdout}\n{result.stderr}".casefold()
-        if "no such device" in detail or "unable to access interface" in detail:
+        if "no such device" in detail:
             return False
         raise WireGuardError(f"No se pudo consultar la interfaz {interface}: {(result.stderr or result.stdout).strip()}")
 
     # Configuracion de peers en interfaces activas
 
-    def peer_allowed_ips(self, interface: str) -> dict[str, set[str]]:
-        """Obtiene las direcciones permitidas de cada peer activo."""
-        result = self._run(["wg", "show", interface, "allowed-ips"], check=False)
-        if result.returncode != 0:
-            detail = f"{result.stdout}\n{result.stderr}".casefold()
-            if "no such device" in detail or "unable to access interface" in detail:
-                return {}
-            raise WireGuardError(f"No se pudieron consultar los peers de {interface}: {(result.stderr or result.stdout).strip()}")
-        peers: dict[str, set[str]] = {}
-        for line in result.stdout.splitlines():
-            parts = line.split()
-            if not parts:
-                continue
-            allowed = set()
-            for token in parts[1:]:
-                allowed.update(item for item in token.split(",") if item)
-            peers[parts[0]] = allowed
-        return peers
+    def live_config(self, interface: str) -> str:
+        """Captura la configuracion activa, incluidos los ajustes de los peers."""
+        return self._run(["wg", "showconf", interface], private=True).stdout
 
-    def set_peer(self, interface: str, public_key: str, ip: str, *, save: bool = True, rollback_ip: Optional[str] = None, endpoint: Optional[str] = None) -> None:
-        """Configura un peer y revierte el cambio si no puede guardarse."""
-        command = ["wg", "set", interface, "peer", public_key, "allowed-ips", f"{ip}/32"]
-        if endpoint:
-            command.extend(["endpoint", endpoint])
-        self._run(command)
-        if save:
-            try:
-                self.save_interface(interface)
-            except BaseException as exc:
-                rollback_error = self._rollback_set_peer(interface, public_key, rollback_ip)
-                if rollback_error:
-                    raise WireGuardError(f"{exc}; tambien fallo la reversion: {rollback_error}") from exc
-                raise
+    def restore_peers(self, interface: str, content: str) -> None:
+        """Restaura la configuracion activa y vuelve a guardarla."""
+        self._run(["wg", "syncconf", interface, "/dev/stdin"], input_text=content)
+        self.save_interface(interface)
 
-    def remove_peer(self, interface: str, public_key: str, *, save: bool = True, rollback_ip: Optional[str] = None) -> None:
-        """Elimina un peer y revierte el cambio si no puede guardarse."""
+    def matches_database(self, interface: str, public_key: str, expected: dict[str, str]) -> bool:
+        """Compara la identidad y los peers guardados y, si existe, los activos."""
+        # shortcut: solo verifica datos del JSON; compare la configuracion completa si tambien se guardan ajustes externos.
+        if not self.config_exists(interface):
+            return False
+        configs = [self._run(["wg-quick", "strip", interface], private=True).stdout]
+        if self.interface_is_active(interface):
+            configs.append(self.live_config(interface))
+        for content in configs:
+            lines = (line.split("#", 1)[0].strip() for line in content.splitlines())
+            server, *peers = re.split(r"(?im)^\[Peer\]$", "\n".join(lines))
+            private_keys = re.findall(r"(?im)^PrivateKey[ \t]*=[ \t]*(\S+)$", server)
+            if len(private_keys) != 1:
+                return False
+            actual_key = self._run(["wg", "pubkey"], input_text=private_keys[0] + "\n").stdout.strip()
+            if actual_key != public_key:
+                return False
+            actual = {}
+            for peer in peers:
+                keys = re.findall(r"(?im)^PublicKey[ \t]*=[ \t]*(\S+)$", peer)
+                allowed_ips = re.findall(r"(?im)^AllowedIPs[ \t]*=[ \t]*(\S+)$", peer)
+                if len(keys) != 1 or len(allowed_ips) != 1 or keys[0] in actual:
+                    return False
+                actual[keys[0]] = allowed_ips[0]
+            if actual != expected:
+                return False
+        return True
+
+    def set_peer(self, interface: str, public_key: str, ip: str) -> None:
+        """Configura y guarda un peer."""
+        self._run(["wg", "set", interface, "peer", public_key, "allowed-ips", f"{ip}/32"])
+        self.save_interface(interface)
+
+    def remove_peer(self, interface: str, public_key: str) -> None:
+        """Elimina y guarda un peer."""
         self._run(["wg", "set", interface, "peer", public_key, "remove"])
-        if save:
-            try:
-                self.save_interface(interface)
-            except BaseException as exc:
-                rollback_error = None
-                if rollback_ip:
-                    try:
-                        self._run(
-                            [
-                                "wg",
-                                "set",
-                                interface,
-                                "peer",
-                                public_key,
-                                "allowed-ips",
-                                f"{rollback_ip}/32",
-                            ]
-                        )
-                        self.save_interface(interface)
-                    except BaseException as rollback_exc:
-                        rollback_error = rollback_exc
-                if rollback_error:
-                    raise WireGuardError(f"{exc}; tambien fallo la reversion: {rollback_error}") from exc
-                raise
-
-    def _rollback_set_peer(self, interface: str, public_key: str, rollback_ip: Optional[str]) -> Optional[BaseException]:
-        """Revierte la configuracion de un peer tras un fallo."""
-        try:
-            if rollback_ip:
-                self._run(
-                    [
-                        "wg",
-                        "set",
-                        interface,
-                        "peer",
-                        public_key,
-                        "allowed-ips",
-                        f"{rollback_ip}/32",
-                    ]
-                )
-            else:
-                self._run(["wg", "set", interface, "peer", public_key, "remove"])
-            self.save_interface(interface)
-        except BaseException as exc:
-            return exc
-        return None
+        self.save_interface(interface)
 
     def save_interface(self, interface: str) -> None:
         """Guarda la configuracion activa de una interfaz."""
         self._run(["wg-quick", "save", interface])
 
-    # Diagnostico y copias de seguridad
+    # Diagnostico
 
     def ping_ip(self, ip: str) -> float:
         """Mide la latencia de una IP o devuelve un valor negativo."""
@@ -367,24 +325,3 @@ class WireGuardSystem:
             return float(match.group(1).replace(",", "."))
         except ValueError:
             return -1.0
-
-    def backup_configs(self, interfaces: Iterable[str], directory: Path) -> list[Path]:
-        """Copia las configuraciones indicadas a un directorio de respaldo."""
-        directory.mkdir(parents=True, exist_ok=True)
-        try:
-            directory.chmod(0o700)
-        except OSError:
-            pass
-        copied = []
-        for interface in interfaces:
-            source = self.config_path(interface)
-            if not source.exists():
-                continue
-            destination = directory / source.name
-            try:
-                shutil.copy2(source, destination)
-                destination.chmod(0o600)
-            except OSError as exc:
-                raise WireGuardError(f"No se pudo respaldar {source}: {exc}") from exc
-            copied.append(destination)
-        return copied

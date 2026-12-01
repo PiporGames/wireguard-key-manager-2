@@ -74,12 +74,20 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 El archivo `.env`, el JSON y cualquier `.conf` exportado contienen o protegen
 credenciales y no deben subirse al repositorio.
 
+En una instalacion nueva, cree la base una sola vez:
+
+```bash
+sudo python3 keyManager.py --init
+```
+
+El comando no sobrescribe una base existente. Si esperaba que la base ya
+existiera, compruebe su ruta y montaje o restaure el backup.
+
 ## Configuracion global
 
 | Variable | Valor por defecto | Funcion |
 |---|---|---|
 | `KEYS_DB_FILE` | `keys_database.json` | Ruta del JSON. Las rutas relativas parten del proyecto. |
-| `WG_CONFIG_DIR` | `/etc/wireguard` | Directorio de los `wgX.conf`. |
 | `WG_INTERFACE_PREFIX` | `wg` | Prefijo utilizado al asignar interfaces. |
 | `WG_BASE_PORT` | `51820` | Puerto de `wg0`; cada indice suma uno. |
 | `WG_DEFAULT_ENDPOINT_HOST` | `vpn.example.com` | Host propuesto al crear una subred. |
@@ -97,10 +105,7 @@ credenciales y no deben subirse al repositorio.
 Los valores del entorno del proceso tienen prioridad sobre `.env`. Los cambios
 requieren reiniciar el programa o servicio.
 
-`WIREGUARD_ENDPOINT` y `DNS_SERVER` se conservan como fallback para una
-configuracion antigua. Si faltan los nuevos valores `WG_*`, tambien pueden
-proponer los defaults de nuevas subredes. Para una instalacion nueva deben
-utilizarse exclusivamente las variables de la tabla.
+Las unidades `wg-quick@` y el gestor usan `/etc/wireguard`.
 
 ## Subredes
 
@@ -154,7 +159,7 @@ la IP del servidor.
 
 Un peer puede:
 
-- Cambiar de IP dentro de su subred.
+- Cambiar de nombre, IP WireGuard o IP local sin cambiar sus claves.
 - Moverse a otra subred conservando sus claves.
 - Exportarse como texto, archivo o Base64 especial.
 - Eliminarse de WireGuard y del JSON.
@@ -174,9 +179,8 @@ sudo python3 keyManager.py
 El menu permite listar, crear, editar y eliminar subredes; gestionar peers;
 exportar perfiles y ejecutar pings.
 
-No utilice la CLI mientras el panel web esta realizando cambios. El proyecto
-esta pensado para una sola instancia administradora y no incorpora locking
-multiproceso.
+Detenga el panel antes de arrancar la CLI. El gestor usa un bloqueo de Linux
+para impedir que la CLI y el panel se ejecuten a la vez.
 
 ## Panel web
 
@@ -191,7 +195,7 @@ Abra `http://localhost:9999`. El panel permite:
 
 - Crear, editar, seleccionar y eliminar subredes.
 - Configurar sus AllowedIPs.
-- Filtrar y gestionar peers.
+- Filtrar peers y editar su nombre, subred, IP WireGuard e IP local.
 - Exportar perfiles sin abandonar el panel.
 - Copiar una clave privada concreta bajo demanda.
 - Ejecutar ping sobre los peers de una subred.
@@ -202,7 +206,10 @@ HTTPS, configure `WEB_COOKIE_SECURE=true`.
 
 ## Servicio systemd
 
-Instalacion:
+Instalacion: use un directorio propiedad de `root`, por ejemplo
+`/opt/wireguard-keymanager`. El servicio ejecuta el codigo desde ese directorio;
+el instalador rechaza rutas que otros usuarios puedan modificar. Prepare `.env`
+y ejecute `--init` desde esa copia si es una instalacion nueva.
 
 ```bash
 sudo bash install-service.sh
@@ -313,6 +320,17 @@ encienden o apagan la interfaz y su unidad systemd.
 `ip` tambien es opcional al mover. Si se omite al cambiar de red, se asigna la
 primera libre.
 
+`POST /api/peers/update` permite cambiar el nombre, la subred o cualquiera de
+las dos IPs sin regenerar las claves:
+
+```json
+{"name": "portatil", "new_name": "portatil-ana", "localip": "192.168.1.25"}
+```
+
+`name` identifica el peer actual. Los demas campos son opcionales. Envie
+`localip` como texto vacio para borrarla. `subnet_id` e `ip` siguen las mismas
+reglas que en `/api/peers/move`.
+
 `POST /api/peers/delete`:
 
 ```json
@@ -343,53 +361,6 @@ reconoce el parser de la version modificada de WireGuard para Windows.
 Los errores API usan JSON `{"error": "mensaje"}` y codigos 400, 401, 403,
 404, 409, 500 o 503 segun el caso.
 
-## Migracion desde dos redes fijas
-
-La base antigua no se modifica durante un arranque normal. Si el servicio ya
-esta instalado, detengalo y compruebe que realmente quedo inactivo:
-
-```bash
-sudo systemctl stop wireguard-keymanager
-sudo systemctl is-active wireguard-keymanager
-```
-
-El segundo comando debe mostrar `inactive`. Si la unidad no esta instalada,
-omita ambos comandos. Despues ejecute la migracion y solo reinicie el servicio
-si termina correctamente:
-
-```bash
-sudo python3 keyManager.py --migrate
-sudo systemctl start wireguard-keymanager
-```
-
-La migracion:
-
-1. Valida el JSON, las claves, las IPs/AllowedIPs y los peers conocidos de
-   `wg0`.
-2. Se detiene si existe un `wg1.conf`, una `wg1` activa ajena o peers no
-   inventariados.
-3. Exige `SaveConfig = true` cuando `wg0` esta activa, para poder restaurar su
-   estado exacto si falla la migracion.
-4. Conserva los `Endpoint` de los peers y se detiene ante directivas de peer
-   que no puede conservar, como `PresharedKey`; también muestra las directivas
-   adicionales de `[Interface]`.
-5. Muestra cualquier IP que deba cambiar.
-6. Exige escribir `MIGRAR`.
-7. Guarda backups separados del JSON y `wg0.conf` bajo `WG_CONFIG_DIR`.
-8. Recrea `wg0` para `10.1.1.0/24` y `wg1` para `10.1.2.0/24`.
-9. Conserva nombres y pares de claves de los clientes.
-10. Genera claves de servidor nuevas y registra cada peer.
-
-La antigua red de usuarios permitia asignar `10.1.2.1`. Esa direccion queda
-ahora reservada al servidor de `wg1`; si estaba ocupada, el asistente muestra y
-asigna otra IP libre antes de pedir confirmacion.
-
-Todos los perfiles deben exportarse e importarse de nuevo. Tambien deben
-abrirse o redirigirse los puertos UDP de ambas interfaces.
-
-`--migrate --yes` omite la confirmacion interactiva y solo debe utilizarse
-despues de revisar manualmente la base y la configuracion.
-
 ## Base de datos y backups
 
 El formato actual es:
@@ -406,8 +377,8 @@ El esquema completo y el flujo de cada operacion se explican en
 [`CODE_GUIDE.md`](CODE_GUIDE.md).
 
 Para un backup normal, use un directorio privado fuera del repositorio. Estos
-comandos suponen las rutas por defecto; adaptense si se cambiaron
-`KEYS_DB_FILE` o `WG_CONFIG_DIR`:
+comandos suponen las rutas por defecto; adapte la ruta del JSON si cambio
+`KEYS_DB_FILE`:
 
 ```bash
 sudo install -d -m 700 /var/backups/wireguard-keymanager
@@ -416,6 +387,13 @@ sudo cp -a /etc/wireguard /var/backups/wireguard-keymanager/wireguard
 ```
 
 No edite el JSON mientras el servicio o la CLI esten activos.
+
+Tras una interrupcion, el archivo `<base>.pending` indica las interfaces que
+se estaban modificando. Antes de la siguiente escritura, el gestor compara la
+identidad y las IPs de los peers en los archivos y las interfaces activas con
+el JSON. Si no coinciden, detenga el gestor y restaure un conjunto coherente
+de archivos e interfaces. La siguiente escritura vuelve a comprobarlos. Si
+la marca esta vacia, retirela solo despues de comprobar el estado manualmente.
 
 ## Diagnostico
 
@@ -435,13 +413,14 @@ sudo journalctl -u wg-quick@wg0 -n 50 --no-pager
 Si una operacion falla:
 
 - Compruebe que el servicio se ejecuta como root.
-- Revise `WG_CONFIG_DIR` y los permisos.
+- Revise los permisos de `/etc/wireguard` y del JSON.
 - Compruebe que el puerto UDP no esta ocupado.
 - Revise `journalctl` y `wg show`.
 - Verifique que el router y firewall permiten el puerto de esa subred.
 - Compruebe que forwarding y rutas externas estan configurados.
 
 `/health` devuelve `degraded` cuando alguna interfaz registrada no esta activa.
+Devuelve 503 si falta la base o no se puede leer.
 
 ## Limitaciones intencionadas
 

@@ -4,7 +4,7 @@ set -euo pipefail
 
 SERVICE_NAME="wireguard-keymanager"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P)"
 SCRIPT_PATH="${SCRIPT_DIR}/keyManager.py"
 ACTION="${1:-install}"
 
@@ -27,7 +27,7 @@ if [ "${ACTION}" != "install" ]; then
     exit 1
 fi
 
-for command_name in python3 wg wg-quick ping systemctl; do
+for command_name in /usr/bin/python3 wg wg-quick ping systemctl; do
     if ! command -v "${command_name}" >/dev/null 2>&1; then
         echo "Error: no se encuentra el comando ${command_name}." >&2
         exit 1
@@ -44,29 +44,45 @@ if [ ! -f "${SCRIPT_DIR}/.env" ]; then
     exit 1
 fi
 
-chmod 600 "${SCRIPT_DIR}/.env"
-
 if [ ! -d "${SCRIPT_DIR}/web" ]; then
     echo "Error: falta el directorio web del panel." >&2
     exit 1
 fi
 
-PYTHON_BIN="$(command -v python3)"
-if [[ "${SCRIPT_DIR}" == *$'\n'* || "${SCRIPT_DIR}" == *'"'* ]]; then
+if [[ "${SCRIPT_DIR}" == *[[:cntrl:]]* ]]; then
     echo "Error: la ruta del proyecto contiene caracteres no soportados." >&2
     exit 1
 fi
 
-set +e
-PYTHONPATH="${SCRIPT_DIR}" "${PYTHON_BIN}" - <<'PY'
+if ! /usr/bin/python3 -I - "$SCRIPT_DIR" <<'PY'
+import os
+import stat
 import sys
+from pathlib import Path
 
-from config import load_config
-from storage import JsonStorage, LegacyDatabaseError
+def require_trusted(path):
+    info = path.lstat()
+    if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"{path} debe pertenecer a root y no admitir cambios de otros usuarios")
 
 try:
+    root = Path(sys.argv[1])
+    for path in (root, *root.parents):
+        require_trusted(path)
+    for current, dirs, files in os.walk(root, onerror=lambda error: sys.exit(str(error))):
+        for name in dirs + files:
+            if Path(current) != root or name != ".git":
+                require_trusted(Path(current) / name)
+        if Path(current) == root and ".git" in dirs:
+            dirs.remove(".git")
+    sys.path.insert(0, str(root))
+    from config import load_config
+    from storage import JsonStorage
+
     config = load_config()
     JsonStorage(config.db_path).load()
+    for name in ("login.html", "admin.html", "style.css", "app.js", "wireguard-icon.svg"):
+        (root / "web" / name).read_text(encoding="utf-8")
     if config.web_admin_password == "cambia-esta-contrasena":
         raise ValueError("WEB_ADMIN_PASSWORD no puede ser el placeholder")
     if config.web_api_secret == "cambia-este-secreto-api":
@@ -75,30 +91,19 @@ try:
         print("Aviso: se recomienda una WEB_ADMIN_PASSWORD de al menos 12 caracteres", file=sys.stderr)
     if config.web_api_secret and len(config.web_api_secret) < 24:
         print("Aviso: se recomienda un WEB_API_SECRET de al menos 24 caracteres", file=sys.stderr)
-except LegacyDatabaseError as exc:
-    print(exc, file=sys.stderr)
-    raise SystemExit(3)
 except Exception as exc:
     print(exc, file=sys.stderr)
     raise SystemExit(1)
 PY
-PREFLIGHT_STATUS=$?
-set -e
-
-if [ "${PREFLIGHT_STATUS}" -eq 3 ]; then
-    echo "Error: detenga el servicio y migre la base antes de instalar:" >&2
-    echo "  sudo systemctl stop ${SERVICE_NAME}" >&2
-    echo "  sudo systemctl is-active ${SERVICE_NAME}  # debe mostrar inactive" >&2
-    echo "  sudo python3 \"${SCRIPT_PATH}\" --migrate" >&2
+then
+    echo "Error: revise los permisos, .env y la base de datos antes de instalar." >&2
     exit 1
 fi
 
-if [ "${PREFLIGHT_STATUS}" -ne 0 ]; then
-    echo "Error: revise .env y la base de datos antes de instalar." >&2
-    exit 1
-fi
-
-chmod +x "${SCRIPT_PATH}"
+chmod 600 "${SCRIPT_DIR}/.env"
+UNIT_SCRIPT_PATH=${SCRIPT_PATH//\\/\\\\}
+UNIT_SCRIPT_PATH=${UNIT_SCRIPT_PATH//\"/\\\"}
+UNIT_SCRIPT_PATH=${UNIT_SCRIPT_PATH//%/%%}
 
 cat >"${SERVICE_FILE}" <<EOF
 [Unit]
@@ -107,12 +112,13 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-Type=simple
+Type=exec
 User=root
-WorkingDirectory=${SCRIPT_DIR}
-ExecStart=${PYTHON_BIN} ${SCRIPT_PATH} --server
+ExecStart=:/usr/bin/python3 -Es "${UNIT_SCRIPT_PATH}" --server
 Restart=on-failure
 RestartSec=5
+KillMode=mixed
+TimeoutStopSec=infinity
 UMask=0077
 Environment=PYTHONUNBUFFERED=1
 

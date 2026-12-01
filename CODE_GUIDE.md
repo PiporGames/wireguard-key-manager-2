@@ -9,7 +9,6 @@ son necesarias para una herramienta casera.
 | Archivo | Responsabilidad |
 |---|---|
 | `keyManager.py` | Casos de uso, CLI, exportaciones y ping. |
-| `migration.py` | Migracion aislada del formato legacy y su rollback. |
 | `config.py` | Lectura de `.env` y validacion de ajustes globales. |
 | `storage.py` | Lectura, validacion y escritura atomica del JSON. |
 | `wireguard.py` | `wg`, `wg-quick`, systemd, configuraciones y ping. |
@@ -96,7 +95,9 @@ referencias, IPs reservadas y pertenencia de cada peer a su subred.
 
 `JsonStorage.save()` escribe primero un temporal en el mismo directorio,
 sincroniza su contenido y lo reemplaza con `os.replace`. Esto evita dejar el
-JSON a medias durante un corte, pero no sustituye un lock entre procesos.
+JSON a medias durante un corte. Un bloqueo en `/run/wireguard-keymanager.lock`
+evita que dos gestores escriban a la vez. `--init` crea la base sin reemplazar
+una existente.
 
 ## Crear una subred
 
@@ -144,14 +145,12 @@ compensar la modificacion anterior.
 `delete_peer()` realiza el orden inverso y conserva los datos en memoria hasta
 que WireGuard confirma la eliminacion.
 
-Los peers se identifican por nombre globalmente unico. Si se quiere cambiar a
-IDs independientes, deben actualizarse API, UI, exportaciones y migracion de
-forma coordinada.
+Los peers se identifican por nombre globalmente unico. El panel puede cambiar
+el nombre y la IP local sin modificar WireGuard.
 
-El panel siempre crea el peer en la subred seleccionada. Para una IP manual,
-la interfaz bloquea los tres primeros octetos y solo envia una direccion
-completa despues de validar el ultimo; el gestor vuelve a validarla contra el
-CIDR, las direcciones reservadas y los peers existentes.
+El panel siempre crea el peer en la subred seleccionada. El gestor valida
+cualquier IP manual contra el CIDR, las direcciones reservadas y los peers
+existentes.
 
 ## Encender y apagar subredes
 
@@ -201,11 +200,14 @@ timeout o fallo del comando.
 
 ## API y panel
 
-`webAdmin.py` carga los cuatro assets al arrancar y define un
+`webAdmin.py` carga los recursos del panel al arrancar y define un
 `BaseHTTPRequestHandler` servido por `ThreadingHTTPServer`. Cada request
 funcional crea un gestor nuevo, por lo que lee el JSON mas reciente. Un lock
 serializa todas las operaciones del gestor para evitar dos escrituras HTTP
 simultaneas sobre el JSON.
+El ping libera el bloqueo una vez leida la base y solo admite una ejecucion
+a la vez. Al detener el servicio, se rechazan nuevas escrituras y se espera
+a la que ya hubiera empezado.
 
 Las sesiones viven en memoria, caducan y se pierden al reiniciar. Los POST del
 panel requieren CSRF. Un Bearer correcto sustituye cookie y CSRF para clientes
@@ -218,34 +220,13 @@ navegador. Los detalles operativos quedan en el log del servicio.
 subred seleccionada. Cuando se cambie una respuesta API, hay que actualizar el
 render asociado y el ejemplo correspondiente del README.
 
-## Migracion
+## Recuperacion tras un fallo
 
-`migration.migrate_legacy_database()` es el unico flujo que interpreta el formato con
-`network_type` y las redes antiguas `10.1.1.0/24` y `10.1.2.0/24`.
-`storage.is_legacy_database()` solo reconoce su estructura para exigir la
-migracion. La red de cada peer se determina por su IP, que es el dato efectivo
-utilizado por WireGuard.
-
-`keyManager.py` conserva una funcion puente y la opcion `--migrate`, pero carga
-`migration.py` solo cuando se solicita esa operacion. La migracion no participa
-en el arranque normal, el servidor web ni la gestion cotidiana.
-
-El resto del programa no debe volver a incorporar esas constantes. Tras la
-migracion, toda operacion resuelve la red mediante `subnet_id`.
-
-La migracion ejecuta comprobaciones antes de detener `wg0`, crea backups e
-intenta restaurar la configuracion anterior si falla. Si tambien falla esa
-compensacion, el error indica que interfaces debe revisar el administrador.
-Las IPs `.1` ocupadas se reasignan porque la primera IP util pertenece ahora al
-servidor.
-
-Cuando `wg0` esta activa se exige `SaveConfig = true`. El mapa completo de
-claves publicas y AllowedIPs se compara antes y despues de detenerla. Las
-`Endpoint` se conserva al registrar el peer en la interfaz nueva. Otras
-directivas adicionales de `[Peer]`, como `PresharedKey`, detienen la migracion
-porque el JSON antiguo no contiene informacion suficiente para conservarlas.
-El rollback utiliza el `wg0.conf` sincronizado despues del apagado y restaura
-por separado los estados activo y habilitado de systemd.
+Antes de una operacion que escribe tanto en WireGuard como en el JSON, el
+gestor guarda la lista de interfaces afectadas en `<base>.pending`. Si la
+operacion falla, la siguiente escritura comprueba que ambas fuentes coincidan
+antes de retirar la marca. Las operaciones de peers guardan una copia de la
+configuracion activa para restaurar el peer completo si una fase posterior falla.
 
 ## Como modificar el proyecto
 
@@ -275,5 +256,5 @@ Para agregar una operacion WireGuard:
 Los comentarios deben explicar decisiones no evidentes, como reservas de IP o
 orden de rollback. No deben repetir literalmente la instruccion siguiente.
 
-Las funciones que tocan WireGuard, archivos sensibles o migracion deben
+Las funciones que tocan WireGuard o archivos sensibles deben
 mantener docstrings breves que indiquen sus efectos laterales.

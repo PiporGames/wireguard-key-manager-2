@@ -63,15 +63,15 @@
       "peer-name",
       "peer-subnet",
       "peer-subnet-name",
-      "peer-ip-prefix",
-      "peer-ip-octet",
+      "peer-ip",
       "peer-local-ip",
-      "move-dialog",
-      "move-form",
-      "move-name",
-      "move-subnet",
-      "move-ip-prefix",
-      "move-ip-octet",
+      "edit-peer-dialog",
+      "edit-peer-form",
+      "edit-peer-original-name",
+      "edit-peer-name",
+      "edit-peer-subnet",
+      "edit-peer-ip",
+      "edit-peer-local-ip",
       "config-dialog",
       "config-title",
       "config-output",
@@ -110,8 +110,10 @@
     elements["create-peer"].addEventListener("click", openPeerForm);
     elements["peer-form"].addEventListener("submit", createPeer);
     elements["peers-body"].addEventListener("click", handlePeerAction);
-    elements["move-form"].addEventListener("submit", movePeer);
-    elements["move-subnet"].addEventListener("change", updateMoveIpPrefix);
+    elements["edit-peer-form"].addEventListener("submit", savePeer);
+    elements["edit-peer-subnet"].addEventListener("change", () => {
+      elements["edit-peer-ip"].value = "";
+    });
 
     // Copia la configuracion de forma asincrona y controla el estado del boton.
     elements["copy-config"].addEventListener("click", (event) => {
@@ -330,7 +332,7 @@
             <button class="button secondary tiny" type="button" data-peer-action="download" data-peer-name="${escapeHtml(peer.name)}">Archivo</button>
             <button class="button secondary tiny" type="button" data-peer-action="base64" data-peer-name="${escapeHtml(peer.name)}">Base64</button>
             <button class="button secondary tiny" type="button" data-peer-action="private" data-peer-name="${escapeHtml(peer.name)}">Privada</button>
-            <button class="button secondary tiny" type="button" data-peer-action="move" data-peer-name="${escapeHtml(peer.name)}">Mover</button>
+            <button class="button secondary tiny" type="button" data-peer-action="edit" data-peer-name="${escapeHtml(peer.name)}">Editar</button>
             <button class="button danger tiny" type="button" data-peer-action="delete" data-peer-name="${escapeHtml(peer.name)}">Eliminar</button>
           </div>
         </td>
@@ -521,7 +523,6 @@
     elements["peer-form"].reset();
     elements["peer-subnet"].value = subnet.id;
     elements["peer-subnet-name"].value = `${subnet.name} (${subnet.cidr})`;
-    elements["peer-ip-prefix"].textContent = subnetIpPrefix(subnet);
     openDialog(elements["peer-dialog"]);
     // Enfoca el nombre cuando el dialogo ya esta visible.
     window.setTimeout(() => elements["peer-name"].focus(), 0);
@@ -537,7 +538,7 @@
         name: elements["peer-name"].value.trim(),
         subnet_id: elements["peer-subnet"].value,
       };
-      const ip = composeIp(elements["peer-ip-prefix"].textContent, elements["peer-ip-octet"].value);
+      const ip = elements["peer-ip"].value.trim();
       if (ip) body.ip = ip;
       const localIp = elements["peer-local-ip"].value.trim();
       if (localIp) body.localip = localIp;
@@ -561,8 +562,8 @@
     if (!peer) return;
 
     const action = button.dataset.peerAction;
-    if (action === "move") {
-      openMoveForm(peer);
+    if (action === "edit") {
+      openPeerEditForm(peer);
       return;
     }
     if (action === "delete") {
@@ -604,7 +605,7 @@
     if (!response.ok) throw await responseError(response);
 
     const blob = await responseBlob(response);
-    const filename = responseFilename(response, `${peer.name}.conf`);
+    const filename = `${peer.name}.conf`;
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -618,40 +619,34 @@
     showToast(`Archivo ${filename} descargado.`, "success");
   }
 
-  // Prepara y abre el formulario para mover un peer.
-  function openMoveForm(peer) {
-    elements["move-name"].value = peer.name;
-    elements["move-ip-octet"].value = "";
-    fillSubnetSelect(elements["move-subnet"], peer.subnet_id);
-    updateMoveIpPrefix();
-    openDialog(elements["move-dialog"]);
+  function openPeerEditForm(peer) {
+    elements["edit-peer-original-name"].value = peer.name;
+    elements["edit-peer-name"].value = peer.name;
+    elements["edit-peer-ip"].value = peer.ip;
+    elements["edit-peer-local-ip"].value = peer.localip || "";
+    fillSubnetSelect(elements["edit-peer-subnet"], peer.subnet_id);
+    openDialog(elements["edit-peer-dialog"]);
+    elements["edit-peer-name"].focus();
   }
 
-  // Sincroniza el prefijo bloqueado con la subred de destino.
-  function updateMoveIpPrefix() {
-    const subnet = getSubnet(elements["move-subnet"].value);
-    elements["move-ip-prefix"].textContent = subnet ? subnetIpPrefix(subnet) : "";
-  }
-
-  // Procesa el traslado de un peer a otra subred.
-  function movePeer(event) {
+  function savePeer(event) {
     event.preventDefault();
-    const submit = event.submitter || elements["move-form"].querySelector('[type="submit"]');
-    // Ejecuta el traslado asincrono mientras bloquea el control de envio.
+    const submit = event.submitter || elements["edit-peer-form"].querySelector('[type="submit"]');
     runBusy(submit, async () => {
       const body = {
-        name: elements["move-name"].value,
-        subnet_id: elements["move-subnet"].value,
+        name: elements["edit-peer-original-name"].value,
+        new_name: elements["edit-peer-name"].value.trim(),
+        subnet_id: elements["edit-peer-subnet"].value,
+        ip: elements["edit-peer-ip"].value.trim(),
+        localip: elements["edit-peer-local-ip"].value.trim(),
       };
-      const ip = composeIp(elements["move-ip-prefix"].textContent, elements["move-ip-octet"].value);
-      if (ip) body.ip = ip;
-      const result = await apiJson("/api/peers/move", { method: "POST", body });
-      closeDialog("move-dialog");
+      const result = await apiJson("/api/peers/update", { method: "POST", body });
+      closeDialog("edit-peer-dialog");
       state.selectedSubnetId = body.subnet_id;
       await refreshAll(body.subnet_id);
       const reexport = Boolean(result && result.profiles_require_reexport);
       showToast(
-        reexport ? "Peer movido. Reexporta su perfil." : "Peer actualizado.",
+        reexport ? "Peer actualizado. Reexporta su perfil." : "Peer actualizado.",
         "success",
       );
     });
@@ -741,21 +736,6 @@
     });
     select.replaceChildren(fragment);
     if (selectedId && getSubnet(selectedId)) select.value = selectedId;
-  }
-
-  // Obtiene los tres primeros octetos usados como prefijo fijo en el panel.
-  function subnetIpPrefix(subnet) {
-    return `${String(subnet.server_ip).split(".").slice(0, 3).join(".")}.`;
-  }
-
-  // Une el prefijo bloqueado con un ultimo octeto opcional y validado.
-  function composeIp(prefix, rawOctet) {
-    const value = String(rawOctet || "").trim();
-    if (!value) return null;
-    if (!/^\d{1,3}$/.test(value) || Number(value) > 255) {
-      throw new Error("El ultimo octeto debe ser un numero entre 0 y 255.");
-    }
-    return `${prefix}${Number(value)}`;
   }
 
   // Separa, normaliza y elimina duplicados de una lista de CIDR.
@@ -884,23 +864,11 @@
     }
   }
 
-  // Solicita texto y admite las envolturas JSON conocidas por la API.
-  async function apiText(path, options) {
-    const response = await request(path, options);
+  async function apiText(path) {
+    const response = await request(path);
     const text = await responseText(response);
     if (!response.ok) throw errorFromText(response.status, text);
 
-    const contentType = response.headers.get("Content-Type") || "";
-    if (contentType.includes("application/json") && text) {
-      try {
-        const payload = JSON.parse(text);
-        if (typeof payload === "string") return payload;
-        if (payload && typeof payload.private_key === "string") return payload.private_key;
-        if (payload && typeof payload.text === "string") return payload.text;
-      } catch (error) {
-        throw new Error("El servidor devolvio texto invalido.");
-      }
-    }
     return text;
   }
 
@@ -958,21 +926,6 @@
       }
     }
     return new Error(`Error HTTP ${status}`);
-  }
-
-  // Obtiene un nombre de archivo seguro desde las cabeceras de respuesta.
-  function responseFilename(response, fallback) {
-    const disposition = response.headers.get("Content-Disposition") || "";
-    const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-    const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
-    let filename = fallback;
-    try {
-      if (utfMatch) filename = decodeURIComponent(utfMatch[1]);
-      else if (plainMatch) filename = plainMatch[1];
-    } catch (error) {
-      filename = fallback;
-    }
-    return filename.replace(/[\\/]/g, "_") || fallback;
   }
 
   // Sesion, avisos y portapapeles

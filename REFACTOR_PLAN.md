@@ -158,34 +158,17 @@ El panel separara la gestion de subredes y peers. Permitira crear, editar y
 eliminar redes, seleccionar accesos, filtrar peers por subred, moverlos,
 exportarlos y ejecutar el ping de la red seleccionada.
 
-## Migracion
-
-La base antigua se migrara mediante:
-
-```bash
-sudo python3 keyManager.py --migrate
-```
-
-Se conservaran nombres, claves de clientes y `localip`, y todas las IPs que no
-pasen a estar reservadas como direccion de servidor. Se recrearan `wg0` y
-`wg1` con claves de servidor nuevas. El asistente mostrara cualquier IP que
-deba reasignarse. Todos los clientes tendran que importar de nuevo sus perfiles
-y el administrador debera abrir los puertos UDP nuevos.
-
-La migracion creara backups antes de tocar el JSON o las configuraciones. Si
-encuentra datos ambiguos, se detendra sin adivinar valores.
-
 ## Documentacion
 
 `README.md` explicara instalacion, configuracion, subredes, peers, API,
-migracion, backups, puertos y diagnostico. `CODE_GUIDE.md` describira el modelo
+backups, puertos y diagnostico. `CODE_GUIDE.md` describira el modelo
 JSON, cada modulo y los flujos principales sin extenderse mas de lo necesario.
 
 ## Orden de ejecucion
 
 1. Configuracion y persistencia.
 2. Gestion de interfaces y dominio.
-3. CLI y migracion.
+3. CLI.
 4. API y panel web.
 5. Instalador y configuracion de ejemplo.
 6. Documentacion.

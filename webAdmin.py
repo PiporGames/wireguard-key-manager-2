@@ -5,19 +5,21 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
+import signal
 import socket
 import time
 from html import escape
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import RLock
+from threading import Event, Lock, RLock, current_thread, main_thread
 from typing import Any, Callable, Optional, Union
 from urllib.parse import parse_qs, urlparse
 
 from config import AppConfig
-from storage import LegacyDatabaseError, StorageError
+from storage import StorageError
 from wireguard import WireGuardError
 
 
@@ -46,6 +48,9 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
     sessions: dict[str, dict[str, Any]] = {}
     sessions_lock = RLock()
     manager_lock = RLock()
+    write_lock = Lock()
+    ping_lock = Lock()
+    closing = Event()
     listen_port = int(port if port is not None else config.web_port)
 
     class Handler(BaseHTTPRequestHandler):
@@ -92,11 +97,10 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
             if path == "/health":
                 try:
                     with manager_lock:
-                        payload = manager_factory().health()
+                        manager = manager_factory()
+                    payload = manager.health()
                     code = 200 if payload.get("status") == "ok" else 503
                     self._json(code, payload)
-                except LegacyDatabaseError as exc:
-                    self._json(503, {"status": "migration_required", "error": str(exc)})
                 except Exception:
                     LOGGER.exception("Health check fallido")
                     self._json(503, {"status": "error", "error": "Servicio no disponible"})
@@ -104,6 +108,9 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
 
             if path.startswith("/api/"):
                 if not self._ensure_auth():
+                    return
+                if path == "/api/ping":
+                    self._ping_subnet(parsed.query)
                     return
                 with manager_lock:
                     self._api_get(path, parsed.query)
@@ -131,7 +138,10 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                 except Exception as exc:
                     self._api_error(exc)
                     return
-                with manager_lock:
+                with manager_lock, write_lock:
+                    if closing.is_set():
+                        self._json(503, {"error": "El servicio se esta deteniendo"})
+                        return
                     self._api_post(path, data)
                 return
             self.send_error(404)
@@ -166,13 +176,26 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                     name = self._query_param(query, "name")
                     self._text(200, manager.export_peer_mod_base64(name))
                     return
-                if path == "/api/ping":
-                    subnet_id = self._query_param(query, "subnet_id")
-                    self._json(200, manager.ping_subnet(subnet_id))
-                    return
                 self._json(404, {"error": "Endpoint no encontrado"})
             except Exception as exc:
                 self._api_error(exc)
+
+        def _ping_subnet(self, query: str) -> None:
+            """Toma una copia de lectura y libera el gestor antes de hacer ping."""
+            if not ping_lock.acquire(blocking=False):
+                self._json(409, {"error": "Ya se esta comprobando otra subred"})
+                return
+            try:
+                subnet_id = self._query_param(query, "subnet_id")
+                with manager_lock:
+                    manager = manager_factory()
+                result = manager.ping_subnet(subnet_id)
+            except Exception as exc:
+                self._api_error(exc)
+                return
+            finally:
+                ping_lock.release()
+            self._json(200, result)
 
         def _api_post(self, path: str, data: dict[str, Any]) -> None:
             """Resuelve una solicitud POST de la API."""
@@ -220,6 +243,16 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                     result = manager.move_peer(data.get("name", ""), data.get("subnet_id") or None, data.get("ip") or None)
                     self._json(200, result)
                     return
+                if path == "/api/peers/update":
+                    result = manager.update_peer(
+                        data.get("name", ""),
+                        new_name=data.get("new_name"),
+                        subnet_id=data.get("subnet_id"),
+                        ip=data.get("ip"),
+                        localip=data.get("localip"),
+                    )
+                    self._json(200, result)
+                    return
                 self._json(404, {"error": "Endpoint no encontrado"})
             except Exception as exc:
                 self._api_error(exc)
@@ -244,8 +277,14 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                     self._html(400, _render_login(templates["login"], config.web_app_name, str(exc)))
                 return
 
-            password = str(data.get("password", ""))
-            if not secrets.compare_digest(password, config.web_admin_password):
+            password = data.get("password")
+            try:
+                valid_password = isinstance(password, str) and secrets.compare_digest(
+                    password.encode("utf-8"), config.web_admin_password.encode("utf-8"),
+                )
+            except UnicodeEncodeError:
+                valid_password = False
+            if not valid_password:
                 if api_response:
                     self._json(401, {"error": "Contrasena incorrecta"})
                 else:
@@ -254,10 +293,15 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
 
             session_token = secrets.token_urlsafe(32)
             csrf_token = secrets.token_urlsafe(32)
+            previous = self._session_token()
             with sessions_lock:
+                now = time.monotonic()
+                for token, session in list(sessions.items()):
+                    if session["expires"] <= now or token == previous:
+                        sessions.pop(token, None)
                 sessions[session_token] = {
                     "csrf": csrf_token,
-                    "expires": time.time() + SESSION_LIFETIME_SECONDS,
+                    "expires": now + SESSION_LIFETIME_SECONDS,
                 }
             cookie = self._session_cookie(session_token)
             if api_response:
@@ -275,8 +319,6 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                 self._json(409, {"error": str(exc)})
             elif isinstance(exc, ValueError):
                 self._json(400, {"error": str(exc)})
-            elif isinstance(exc, LegacyDatabaseError):
-                self._json(503, {"error": str(exc), "migration_required": True})
             elif isinstance(exc, (StorageError, WireGuardError)):
                 LOGGER.error("Operacion no disponible: %s", exc)
                 self._json(503, {"error": "La operacion no pudo completarse"})
@@ -331,7 +373,7 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
 
         def _session_token(self) -> Optional[str]:
             """Obtiene un token de sesion vigente de la cookie."""
-            now = time.time()
+            now = time.monotonic()
             header = self.headers.get("Cookie")
             if not header:
                 return None
@@ -341,10 +383,13 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                 return None
             morsel = cookie.get(COOKIE_NAME)
             with sessions_lock:
-                for token, session in list(sessions.items()):
-                    if session["expires"] <= now:
-                        sessions.pop(token, None)
-                if not morsel or morsel.value not in sessions:
+                if not morsel:
+                    return None
+                session = sessions.get(morsel.value)
+                if not session:
+                    return None
+                if session["expires"] <= now:
+                    sessions.pop(morsel.value, None)
                     return None
                 return morsel.value
 
@@ -353,7 +398,11 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
             if not config.web_api_secret:
                 return False
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
-            return scheme.casefold() == "bearer" and bool(token) and secrets.compare_digest(token, config.web_api_secret)
+            return (
+                scheme.casefold() == "bearer"
+                and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token) is not None
+                and secrets.compare_digest(token, config.web_api_secret)
+            )
 
         def _valid_csrf(self) -> bool:
             """Valida el token CSRF o la autenticacion de API."""
@@ -363,7 +412,11 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
             provided = self.headers.get("X-CSRF-Token", "")
             with sessions_lock:
                 expected = sessions.get(token or "", {}).get("csrf", "")
-            return bool(expected and secrets.compare_digest(str(expected), provided))
+            return bool(
+                expected
+                and re.fullmatch(r"[A-Za-z0-9_-]{43}", provided)
+                and secrets.compare_digest(expected, provided)
+            )
 
         def _session_cookie(self, token: str) -> str:
             """Genera la cookie para una sesion activa."""
@@ -436,15 +489,27 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
     LOGGER.info("Iniciando servidor web en http://%s:%s", config.web_host, listen_port)
     try:
         server = ThreadingHTTPServer((config.web_host, listen_port), Handler)
-        server.daemon_threads = True
     except OSError as exc:
         raise RuntimeError(f"No se pudo abrir {config.web_host}:{listen_port}: {exc}") from exc
+    def stop_server(signum, frame):
+        if closing.is_set():
+            return
+        closing.set()
+        raise KeyboardInterrupt
+
+    previous_sigterm = signal.signal(signal.SIGTERM, stop_server) if current_thread() is main_thread() else None
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         LOGGER.info("Servidor detenido")
     finally:
+        closing.set()
         server.server_close()
+        # Espera cualquier escritura ya iniciada, sin esperar conexiones o pings.
+        with write_lock:
+            pass
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 # Carga y renderizado minimo de recursos web

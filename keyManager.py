@@ -12,17 +12,18 @@ import re
 import sys
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from ipaddress import IPv4Network, ip_address, ip_network
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from config import AppConfig, load_config
+from config import AppConfig, load_config, validate_endpoint_host
 from storage import (
     JsonStorage,
-    LegacyDatabaseError,
     StorageError,
     find_peer,
     find_subnet,
+    sync_directory,
 )
 from wireguard import WireGuardError, WireGuardSystem
 
@@ -96,26 +97,6 @@ def safe_filename(name: str) -> str:
     return f"{Path(name).name}.conf"
 
 
-def _validate_endpoint_host(value: str) -> str:
-    """Valida un dominio o una direccion IPv4 para el endpoint."""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("El host publico no puede estar vacio")
-    host = value.strip()
-    if "://" in host or ":" in host:
-        raise ValueError("Indique solo el dominio o IP del endpoint, sin protocolo ni puerto")
-    try:
-        address = ip_address(host)
-    except ValueError:
-        if re.fullmatch(r"[0-9.]+", host):
-            raise ValueError("El endpoint no es una direccion IPv4 valida")
-        if len(host) > 253 or any(not label or len(label) > 63 or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label) for label in host.split(".")):
-            raise ValueError("El endpoint no es un dominio valido")
-    else:
-        if address.version != 4:
-            raise ValueError("El endpoint debe ser un dominio o direccion IPv4")
-    return host
-
-
 def _validate_ipv4(value: str, label: str) -> str:
     """Valida y normaliza una direccion IPv4."""
     try:
@@ -173,16 +154,19 @@ class WireGuardKeyManager:
 
     def start_subnet(self, subnet_id: str) -> None:
         """Habilita e inicia la interfaz de una subred registrada."""
+        self._check_pending_change()
         subnet = find_subnet(self.data, subnet_id)
         self.system.start_interface(subnet["interface"])
 
     def stop_subnet(self, subnet_id: str) -> None:
         """Detiene y deshabilita la interfaz de una subred registrada."""
+        self._check_pending_change()
         subnet = find_subnet(self.data, subnet_id)
         self.system.stop_interface(subnet["interface"])
 
     def create_subnet(self, name: str, cidr: str, endpoint_host: str = "", dns: str = "", allowed_subnet_ids: Any = None, extra_allowed_ips: Any = None) -> dict[str, Any]:
         """Crea y persiste una subred con su interfaz WireGuard."""
+        self._check_pending_change()
         name = sanitize_subnet_name(name, self.config.max_name_length)
         subnet_id = self._unique_subnet_id(slugify(name))
         if any(subnet["name"].casefold() == name.casefold() for subnet in self.data["subnets"]):
@@ -190,7 +174,7 @@ class WireGuardKeyManager:
 
         network = self._validate_new_network(cidr)
         server_ip = str(next(network.hosts()))
-        endpoint_host = _validate_endpoint_host(endpoint_host or self.config.default_endpoint_host)
+        endpoint_host = validate_endpoint_host(endpoint_host or self.config.default_endpoint_host, "El host publico")
         dns = _validate_ipv4(dns or self.config.default_dns or server_ip, "DNS")
         interface, listen_port = self._next_interface_and_port()
         allowed_ids = self._validate_allowed_subnets(allowed_subnet_ids, subnet_id)
@@ -211,25 +195,25 @@ class WireGuardKeyManager:
             "extra_allowed_ips": extra_networks,
         }
 
-        self.system.create_interface(interface, server_ip, str(network), listen_port, private_key)
-        self.data["subnets"].append(subnet)
-        try:
-            self.storage.save(self.data)
-        except BaseException as exc:
-            self.data["subnets"].remove(subnet)
-            rollback_errors = []
+        with self._changing_interfaces(interface):
+            self.system.create_interface(interface, server_ip, str(network), listen_port, private_key)
+            self.data["subnets"].append(subnet)
             try:
-                self.system.delete_interface(interface)
-            except BaseException as rollback_exc:
-                rollback_errors.append(rollback_exc)
-            _raise_if_rollback_failed(exc, rollback_errors)
-            raise
+                self.storage.save(self.data)
+            except BaseException as exc:
+                self.data["subnets"].remove(subnet)
+                try:
+                    self.system.delete_interface(interface)
+                except BaseException as rollback_exc:
+                    _raise_if_rollback_failed(exc, [rollback_exc])
+                raise
         return self._subnet_result(subnet)
 
     def update_subnet(self, subnet_id: str, *, name: Optional[str] = None, endpoint_host: Optional[str] = None, dns: Optional[str] = None, allowed_subnet_ids: Any = None, extra_allowed_ips: Any = None) -> dict[str, Any]:
         """Actualiza los campos configurables de una subred."""
-        subnet = find_subnet(self.data, subnet_id)
-        old_value = copy.deepcopy(subnet)
+        self._check_pending_change()
+        old_subnet = find_subnet(self.data, subnet_id)
+        subnet = old_subnet.copy()
         profile_fields_changed = False
 
         if name is not None:
@@ -238,7 +222,7 @@ class WireGuardKeyManager:
                 raise FileExistsError(f"Ya existe una subred llamada '{clean_name}'")
             subnet["name"] = clean_name
         if endpoint_host is not None:
-            normalized_endpoint = _validate_endpoint_host(endpoint_host or self.config.default_endpoint_host)
+            normalized_endpoint = validate_endpoint_host(endpoint_host or self.config.default_endpoint_host, "El host publico")
             profile_fields_changed |= normalized_endpoint != subnet["endpoint_host"]
             subnet["endpoint_host"] = normalized_endpoint
         if dns is not None:
@@ -254,12 +238,9 @@ class WireGuardKeyManager:
             profile_fields_changed |= normalized_extras != subnet["extra_allowed_ips"]
             subnet["extra_allowed_ips"] = normalized_extras
 
-        try:
-            self.storage.save(self.data)
-        except Exception:
-            subnet.clear()
-            subnet.update(old_value)
-            raise
+        subnets = [subnet if item is old_subnet else item for item in self.data["subnets"]]
+        self.storage.save({**self.data, "subnets": subnets})
+        self.data["subnets"] = subnets
 
         result = self._subnet_result(subnet)
         result["profiles_require_reexport"] = sum(peer["subnet_id"] == subnet_id for peer in self.data["keys"]) if profile_fields_changed else 0
@@ -267,6 +248,7 @@ class WireGuardKeyManager:
 
     def delete_subnet(self, subnet_id: str) -> None:
         """Elimina una subred vacia y su interfaz WireGuard."""
+        self._check_pending_change()
         subnet = find_subnet(self.data, subnet_id)
         if any(peer["subnet_id"] == subnet_id for peer in self.data["keys"]):
             raise ValueError("La subred contiene peers; muevalos o eliminelos primero")
@@ -278,21 +260,19 @@ class WireGuardKeyManager:
         if config_content is None:
             raise WireGuardError(f"Falta la configuracion de {subnet['interface']}; no se eliminara la subred")
         service_state = self.system.service_state(subnet["interface"])
-        self.system.delete_interface(subnet["interface"])
-        self.data["subnets"].remove(subnet)
-        try:
-            self.storage.save(self.data)
-        except BaseException as exc:
-            self.data["subnets"].append(subnet)
-            rollback_errors = []
-            if config_content is not None:
+        subnets = [item for item in self.data["subnets"] if item is not subnet]
+        with self._changing_interfaces(subnet["interface"]):
+            self.system.delete_interface(subnet["interface"])
+            try:
+                self.storage.save({**self.data, "subnets": subnets})
+            except BaseException as exc:
                 try:
                     self.system.restore_interface_config(subnet["interface"], config_content)
                     self.system.restore_service_state(subnet["interface"], *service_state)
                 except BaseException as rollback_exc:
-                    rollback_errors.append(rollback_exc)
-            _raise_if_rollback_failed(exc, rollback_errors)
-            raise
+                    _raise_if_rollback_failed(exc, [rollback_exc])
+                raise
+            self.data["subnets"] = subnets
 
     # Peers
 
@@ -319,6 +299,7 @@ class WireGuardKeyManager:
 
     def create_peer(self, name: str, subnet_id: str, ip: Optional[str] = None, localip: Optional[str] = None) -> dict[str, Any]:
         """Crea y registra un peer en una subred."""
+        self._check_pending_change()
         name = sanitize_peer_name(name, self.config.max_name_length)
         if any(peer["name"] == name for peer in self.data["keys"]):
             raise FileExistsError(f"Ya existe un peer llamado '{name}'")
@@ -336,95 +317,75 @@ class WireGuardKeyManager:
         if localip:
             peer["localip"] = localip
 
-        self.system.set_peer(subnet["interface"], public_key, ip)
-        self.data["keys"].append(peer)
-        try:
-            self.storage.save(self.data)
-        except BaseException as exc:
-            self.data["keys"].remove(peer)
-            rollback_errors = []
-            try:
-                self.system.remove_peer(subnet["interface"], public_key)
-            except BaseException as rollback_exc:
-                rollback_errors.append(rollback_exc)
-            _raise_if_rollback_failed(exc, rollback_errors)
-            raise
+        peers = [*self.data["keys"], peer]
+        with self._changing_peers(subnet["interface"]):
+            self.system.set_peer(subnet["interface"], public_key, ip)
+            self.storage.save({**self.data, "keys": peers})
+            self.data["keys"] = peers
         return self._peer_result(peer)
 
     def delete_peer(self, name: str) -> None:
         """Elimina un peer del sistema y de la persistencia."""
+        self._check_pending_change()
         name = normalize_peer_lookup(name)
         peer = find_peer(self.data, name)
         subnet = find_subnet(self.data, peer["subnet_id"])
-        self.system.remove_peer(subnet["interface"], peer["public_key"], rollback_ip=peer["ip"])
-        self.data["keys"].remove(peer)
-        try:
-            self.storage.save(self.data)
-        except BaseException as exc:
-            self.data["keys"].append(peer)
-            rollback_errors = []
-            try:
-                self.system.set_peer(subnet["interface"], peer["public_key"], peer["ip"])
-            except BaseException as rollback_exc:
-                rollback_errors.append(rollback_exc)
-            _raise_if_rollback_failed(exc, rollback_errors)
-            raise
+        peers = [item for item in self.data["keys"] if item is not peer]
+        with self._changing_peers(subnet["interface"]):
+            self.system.remove_peer(subnet["interface"], peer["public_key"])
+            self.storage.save({**self.data, "keys": peers})
+            self.data["keys"] = peers
 
     def move_peer(self, name: str, destination_subnet_id: Optional[str] = None, new_ip: Optional[str] = None) -> dict[str, Any]:
         """Mueve un peer de subred o cambia su direccion IP."""
+        return self.update_peer(name, subnet_id=destination_subnet_id, ip=new_ip)
+
+    def update_peer(self, name: str, *, new_name: Optional[str] = None, subnet_id: Optional[str] = None, ip: Optional[str] = None, localip: Optional[str] = None) -> dict[str, Any]:
+        """Edita un peer sin cambiar sus claves; localip vacia elimina esa IP."""
+        self._check_pending_change()
         name = normalize_peer_lookup(name)
         peer = find_peer(self.data, name)
+        if subnet_id is not None and not isinstance(subnet_id, str):
+            raise ValueError("El ID de subred debe ser texto")
+        if ip is not None and not isinstance(ip, str):
+            raise ValueError("La IP del peer debe ser texto")
         source_subnet = find_subnet(self.data, peer["subnet_id"])
-        destination = find_subnet(self.data, destination_subnet_id or peer["subnet_id"])
-        destination_ip = self._validate_peer_ip(destination, new_ip, exclude_name=name) if new_ip else (peer["ip"] if destination["id"] == source_subnet["id"] else self._next_available_ip(destination))
-        if destination["id"] == source_subnet["id"] and destination_ip == peer["ip"]:
-            result = self._peer_result(peer)
-            result["profiles_require_reexport"] = False
-            return result
-
-        old_ip = peer["ip"]
-        old_subnet_id = peer["subnet_id"]
-        public_key = peer["public_key"]
-
-        if destination["id"] == source_subnet["id"]:
-            self.system.set_peer(
-                source_subnet["interface"],
-                public_key,
-                destination_ip,
-                rollback_ip=old_ip,
-            )
-        else:
-            self.system.set_peer(destination["interface"], public_key, destination_ip)
-            try:
-                self.system.remove_peer(source_subnet["interface"], public_key, rollback_ip=old_ip)
-            except BaseException as exc:
-                rollback_errors = []
-                try:
-                    self.system.remove_peer(destination["interface"], public_key)
-                except BaseException as rollback_exc:
-                    rollback_errors.append(rollback_exc)
-                _raise_if_rollback_failed(exc, rollback_errors)
-                raise
-
-        peer["ip"] = destination_ip
-        peer["subnet_id"] = destination["id"]
-        try:
-            self.storage.save(self.data)
-        except BaseException as exc:
-            peer["ip"] = old_ip
-            peer["subnet_id"] = old_subnet_id
-            rollback_errors = []
-            try:
-                self.system.set_peer(source_subnet["interface"], public_key, old_ip)
-                if destination["id"] != source_subnet["id"]:
-                    self.system.remove_peer(destination["interface"], public_key)
-            except BaseException as rollback_exc:
-                rollback_errors.append(rollback_exc)
-            _raise_if_rollback_failed(exc, rollback_errors)
-            raise
-
-        result = self._peer_result(peer)
-        result["profiles_require_reexport"] = True
+        destination = find_subnet(self.data, subnet_id or peer["subnet_id"])
+        moved = destination is not source_subnet
+        updated = {**peer, "subnet_id": destination["id"]}
+        if ip:
+            updated["ip"] = self._validate_peer_ip(destination, ip, exclude_name=name)
+        elif moved:
+            updated["ip"] = self._next_available_ip(destination)
+        if new_name is not None and not isinstance(new_name, str):
+            raise ValueError("El nombre del peer debe ser texto")
+        if new_name is not None and new_name.strip() != name:
+            updated["name"] = sanitize_peer_name(new_name, self.config.max_name_length)
+            if any(item["name"] == updated["name"] for item in self.data["keys"]):
+                raise FileExistsError(f"Ya existe un peer llamado '{updated['name']}'")
+        if localip is not None:
+            if not isinstance(localip, str):
+                raise ValueError("localip debe ser texto")
+            if localip.strip():
+                updated["localip"] = _validate_ipv4(localip, "localip")
+            else:
+                updated.pop("localip", None)
+        reexport = moved or updated["ip"] != peer["ip"]
+        if updated != peer:
+            peers = [updated if item is peer else item for item in self.data["keys"]]
+            if reexport:
+                interfaces = (source_subnet["interface"], destination["interface"]) if moved else (source_subnet["interface"],)
+                with self._changing_peers(*interfaces):
+                    self.system.set_peer(destination["interface"], peer["public_key"], updated["ip"])
+                    if moved:
+                        self.system.remove_peer(source_subnet["interface"], peer["public_key"])
+                    self.storage.save({**self.data, "keys": peers})
+                    self.data["keys"] = peers
+            else:
+                self.storage.save({**self.data, "keys": peers})
+                self.data["keys"] = peers
+        result = self._peer_result(updated)
+        result["profiles_require_reexport"] = reexport
         return result
 
     # Exportacion y diagnostico
@@ -522,6 +483,57 @@ class WireGuardKeyManager:
     # Helpers internos
 
     # Conversion de resultados y reglas internas
+
+    def _check_pending_change(self) -> None:
+        try:
+            interfaces = self.storage.pending_path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return
+        data = self.storage.load()
+        subnets = {subnet["interface"]: subnet for subnet in data["subnets"]}
+        if not interfaces:
+            raise StorageError(f"Revise el estado de WireGuard y {self.storage.pending_path}")
+        for interface in interfaces:
+            subnet = subnets.get(interface)
+            if subnet:
+                peers = {
+                    peer["public_key"]: f"{peer['ip']}/32"
+                    for peer in data["keys"] if peer["subnet_id"] == subnet["id"]
+                }
+                matches = self.system.matches_database(interface, subnet["server_public_key"], peers)
+            else:
+                matches = not self.system.config_exists(interface) and not self.system.interface_is_active(interface)
+            if not matches:
+                raise StorageError(f"Operacion pendiente: WireGuard y el JSON no coinciden para {interface}; revise {self.storage.pending_path}")
+        self._clear_pending_change()
+
+    def _clear_pending_change(self) -> None:
+        sync_directory(self.storage.path.parent)
+        if self.config.wg_config_dir.is_dir():
+            sync_directory(self.config.wg_config_dir)
+        self.storage.pending_path.unlink()
+
+    @contextmanager
+    def _changing_interfaces(self, *interfaces: str):
+        self.storage.mark_pending(interfaces)
+        yield
+        self._clear_pending_change()
+
+    @contextmanager
+    def _changing_peers(self, *interfaces: str):
+        snapshots = {interface: self.system.live_config(interface) for interface in interfaces}
+        with self._changing_interfaces(*interfaces):
+            try:
+                yield
+            except BaseException as exc:
+                rollback_errors = []
+                for interface in reversed(interfaces):
+                    try:
+                        self.system.restore_peers(interface, snapshots[interface])
+                    except BaseException as rollback_exc:
+                        rollback_errors.append(rollback_exc)
+                _raise_if_rollback_failed(exc, rollback_errors)
+                raise
 
     def _subnet_result(self, subnet: dict[str, Any]) -> dict[str, Any]:
         """Prepara una subred para devolverla al consumidor."""
@@ -673,13 +685,6 @@ class WireGuardKeyManager:
         }
 
 
-def migrate_legacy_database(config: AppConfig, *, assume_yes: bool = False) -> dict[str, Any]:
-    """Carga bajo demanda la migracion legacy por compatibilidad publica."""
-    from migration import migrate_legacy_database as migrate
-
-    return migrate(config, assume_yes=assume_yes)
-
-
 # Interfaz de terminal y puntos de entrada
 
 def _print_subnets(manager: WireGuardKeyManager) -> None:
@@ -821,40 +826,44 @@ def run_server(config: AppConfig, port: Optional[int] = None) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     """Procesa la CLI y ejecuta el modo solicitado."""
+    parser = argparse.ArgumentParser(description="Gestor de subredes WireGuard")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--server",
+        nargs="?",
+        default=argparse.SUPPRESS,
+        type=int,
+        metavar="PUERTO",
+        help="inicia el panel web y la API",
+    )
+    mode.add_argument("--init", action="store_true", help="crea una base vacia sin sobrescribir la existente")
+    args = parser.parse_args(argv)
+
     try:
         config = load_config()
     except ValueError as exc:
         print(f"Error de configuracion: {exc}", file=sys.stderr)
         return 2
 
-    parser = argparse.ArgumentParser(description="Gestor de subredes WireGuard")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--server",
-        nargs="?",
-        const=config.web_port,
-        type=int,
-        metavar="PUERTO",
-        help="inicia el panel web y la API",
-    )
-    mode.add_argument("--migrate", action="store_true", help="migra la base antigua")
-    parser.add_argument("--yes", action="store_true", help="confirma la migracion")
-    args = parser.parse_args(argv)
-
     try:
-        if args.migrate:
-            result = migrate_legacy_database(config, assume_yes=args.yes)
-            print(json.dumps(result, indent=2, ensure_ascii=False))
-            return 0
-        if args.server is not None:
-            run_server(config, args.server)
-            return 0
-        interactive_menu(config)
+        import fcntl
+
+        with os.fdopen(os.open("/run/wireguard-keymanager.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Cierre primero la otra instancia del gestor WireGuard") from None
+            if args.init:
+                storage = JsonStorage(config.db_path)
+                if storage.pending_path.exists():
+                    raise StorageError(f"Revise la operacion pendiente en {storage.pending_path}")
+                storage.initialize()
+            elif hasattr(args, "server"):
+                run_server(config, args.server)
+            else:
+                interactive_menu(config)
         return 0
-    except LegacyDatabaseError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 3
-    except (StorageError, WireGuardError, ValueError, RuntimeError, FileExistsError) as exc:
+    except (StorageError, WireGuardError, ValueError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
