@@ -65,6 +65,10 @@
       "peer-subnet-name",
       "peer-ip",
       "peer-local-ip",
+      "peer-mac",
+      "qr-dialog",
+      "qr-title",
+      "qr-image",
       "edit-peer-dialog",
       "edit-peer-form",
       "edit-peer-original-name",
@@ -72,6 +76,7 @@
       "edit-peer-subnet",
       "edit-peer-ip",
       "edit-peer-local-ip",
+      "edit-peer-mac",
       "config-dialog",
       "config-title",
       "config-output",
@@ -87,6 +92,8 @@
     bindEvents();
     updateThemeButton();
     refreshAll().catch(reportError);
+    window.setInterval(updateHealth, 1000);
+    elements["qr-dialog"].addEventListener("close", () => elements["qr-image"].removeAttribute("src"));
   }
 
   // Registra los controladores de interaccion de la interfaz.
@@ -310,6 +317,27 @@
     `;
   }
 
+  let checkingHealth = false;
+  async function updateHealth() {
+    if (checkingHealth || document.hidden || state.sessionExpired || !state.peers.length) return;
+    checkingHealth = true;
+    let online;
+    try {
+      const peers = await apiJson("/health");
+      online = new Set(peers.filter((peer) => peer.estado).map((peer) => peer.ip));
+    } catch {
+      online = null;
+    } finally {
+      checkingHealth = false;
+    }
+    elements["peers-body"].querySelectorAll("[data-ip]").forEach((dot) => {
+      const active = online?.has(dot.dataset.ip);
+      dot.classList.toggle("active", Boolean(active));
+      dot.title = !online ? "Estado no disponible" : active ? "Conectado" : "Sin actividad reciente";
+      dot.setAttribute("aria-label", dot.title);
+    });
+  }
+
   // Renderiza la tabla de peers y sus acciones disponibles.
   function renderPeers() {
     const body = elements["peers-body"];
@@ -321,7 +349,7 @@
     state.peers.forEach((peer) => {
       const row = document.createElement("tr");
       row.innerHTML = `
-        <td data-label="Nombre"><strong>${escapeHtml(peer.name)}</strong></td>
+        <td data-label="Nombre"><strong><span class="status-dot" role="img" aria-label="Consultando estado" data-ip="${escapeHtml(peer.ip)}"></span>${escapeHtml(peer.name)}</strong></td>
         <td data-label="Subred"><span class="subnet-chip">${escapeHtml(peer.subnet_name || peer.subnet_id)}</span></td>
         <td data-label="IP WireGuard"><code>${escapeHtml(peer.ip)}</code></td>
         <td data-label="IP local">${peer.localip ? `<code>${escapeHtml(peer.localip)}</code>` : "-"}</td>
@@ -330,6 +358,8 @@
           <div class="row-actions">
             <button class="button secondary tiny" type="button" data-peer-action="config" data-peer-name="${escapeHtml(peer.name)}">Config</button>
             <button class="button secondary tiny" type="button" data-peer-action="download" data-peer-name="${escapeHtml(peer.name)}">Archivo</button>
+            <button class="button secondary tiny" type="button" data-peer-action="qr" data-peer-name="${escapeHtml(peer.name)}">QR</button>
+            ${peer.mac ? `<button class="button secondary tiny" type="button" data-peer-action="wake" data-peer-name="${escapeHtml(peer.name)}">Wake-on-LAN</button>` : ""}
             <button class="button secondary tiny" type="button" data-peer-action="base64" data-peer-name="${escapeHtml(peer.name)}">Base64</button>
             <button class="button secondary tiny" type="button" data-peer-action="private" data-peer-name="${escapeHtml(peer.name)}">Privada</button>
             <button class="button secondary tiny" type="button" data-peer-action="edit" data-peer-name="${escapeHtml(peer.name)}">Editar</button>
@@ -537,6 +567,7 @@
       const body = {
         name: elements["peer-name"].value.trim(),
         subnet_id: elements["peer-subnet"].value,
+        mac: elements["peer-mac"].value.trim(),
       };
       const ip = elements["peer-ip"].value.trim();
       if (ip) body.ip = ip;
@@ -575,6 +606,14 @@
     runBusy(button, async () => {
       if (action === "config") {
         await showPeerConfig(peer);
+      } else if (action === "wake") {
+        await apiJson("/api/peers/wake", { method: "POST", body: { name: peer.name } });
+        showToast(`Paquete Wake-on-LAN enviado a ${peer.mac}.`, "success");
+      } else if (action === "qr") {
+        const svg = await apiText(`/api/export/qr?name=${encodeURIComponent(peer.name)}`);
+        elements["qr-image"].src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+        elements["qr-title"].textContent = `QR de ${peer.name}`;
+        openDialog(elements["qr-dialog"]);
       } else if (action === "download") {
         await downloadPeer(peer);
       } else if (action === "base64") {
@@ -624,6 +663,7 @@
     elements["edit-peer-name"].value = peer.name;
     elements["edit-peer-ip"].value = peer.ip;
     elements["edit-peer-local-ip"].value = peer.localip || "";
+    elements["edit-peer-mac"].value = peer.mac || "";
     fillSubnetSelect(elements["edit-peer-subnet"], peer.subnet_id);
     openDialog(elements["edit-peer-dialog"]);
     elements["edit-peer-name"].focus();
@@ -639,6 +679,7 @@
         subnet_id: elements["edit-peer-subnet"].value,
         ip: elements["edit-peer-ip"].value.trim(),
         localip: elements["edit-peer-local-ip"].value.trim(),
+        mac: elements["edit-peer-mac"].value.trim(),
       };
       const result = await apiJson("/api/peers/update", { method: "POST", body });
       closeDialog("edit-peer-dialog");
@@ -764,19 +805,12 @@
 
   // Dialogos y controles ocupados
 
-  // Abre un dialogo con soporte para navegadores sin showModal.
   function openDialog(dialog) {
-    if (dialog.open) return;
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else dialog.setAttribute("open", "");
+    if (!dialog.open) dialog.showModal();
   }
 
-  // Cierra el dialogo indicado con un mecanismo compatible.
   function closeDialog(id) {
-    const dialog = document.getElementById(id);
-    if (!dialog) return;
-    if (typeof dialog.close === "function" && dialog.open) dialog.close();
-    else dialog.removeAttribute("open");
+    document.getElementById(id).close();
   }
 
   // Ejecuta una tarea protegiendo el control contra activaciones repetidas.
@@ -934,6 +968,7 @@
   function expireSession() {
     if (state.sessionExpired) return;
     state.sessionExpired = true;
+    document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
     elements["session-expired"].hidden = false;
   }
 
@@ -961,7 +996,7 @@
     window.setTimeout(() => toast.remove(), type === "error" ? 8000 : 4500);
   }
 
-  // Copia texto al portapapeles con una alternativa para navegadores antiguos.
+  // El acceso por HTTP en la LAN puede carecer de Clipboard API.
   async function copyText(text) {
     if (!text) throw new Error("No hay contenido para copiar.");
     if (navigator.clipboard && window.isSecureContext) {

@@ -216,6 +216,10 @@
           <input id="peer-local-ip" inputmode="decimal" placeholder="192.168.1.25">
           <small>Se usara para el diagnostico de conectividad local.</small>
         </div>
+        <div class="field">
+          <label for="peer-mac">MAC para Wake-on-LAN (opcional)</label>
+          <input id="peer-mac" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF" pattern="[0-9A-Fa-f]{2}([:\-][0-9A-Fa-f]{2}){5}">
+        </div>
       </div>
       <div class="modal-actions">
         <button class="button secondary" type="button" data-close-dialog="peer-dialog">Cancelar</button>
@@ -253,12 +257,25 @@
           <input id="edit-peer-local-ip" inputmode="decimal" placeholder="192.168.1.25">
           <small>Dejala vacia para quitarla del diagnostico.</small>
         </div>
+        <div class="field">
+          <label for="edit-peer-mac">MAC para Wake-on-LAN (opcional)</label>
+          <input id="edit-peer-mac" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF" pattern="[0-9A-Fa-f]{2}([:\-][0-9A-Fa-f]{2}){5}">
+        </div>
       </div>
       <div class="modal-actions">
         <button class="button secondary" type="button" data-close-dialog="edit-peer-dialog">Cancelar</button>
         <button class="button primary" type="submit">Guardar cambios</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="qr-dialog" class="modal narrow" aria-labelledby="qr-title">
+    <div class="modal-heading">
+      <h2 id="qr-title"></h2>
+      <button class="icon-button" type="button" data-close-dialog="qr-dialog" aria-label="Cerrar">x</button>
+    </div>
+    <img id="qr-image" alt="Código QR del perfil WireGuard">
+    <p>Escanéalo con WireGuard. Contiene la clave privada del cliente.</p>
   </dialog>
 
   <dialog id="config-dialog" class="modal config-modal">

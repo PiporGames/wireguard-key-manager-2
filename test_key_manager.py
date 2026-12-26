@@ -75,6 +75,64 @@ class KeyManagerTests(unittest.TestCase):
         self.assertFalse(result["profiles_require_reexport"])
         self.system.set_peer.assert_not_called()
 
+    def test_wake_requires_valid_saved_mac(self):
+        manager, _ = self.seed()
+        with self.assertRaises(ValueError):
+            manager.update_peer("laptop", mac="bad")
+        self.system.generate_keypair.return_value = (base64.b64encode(bytes(32)).decode(), base64.b64encode(b"x" * 32).decode())
+        peer = manager.create_peer("pc", "home", mac="aa-bb-cc-dd-ee-ff")
+        self.assertEqual(peer["mac"], "AA:BB:CC:DD:EE:FF")
+        with patch("keyManager.socket.socket") as sock:
+            manager.wake_peer("pc")
+            sock.return_value.__enter__.return_value.sendto.assert_called_once_with(
+                b"\xff" * 6 + bytes.fromhex("aabbccddeeff") * 16, ("255.255.255.255", 9)
+            )
+        manager.update_peer("pc", mac="")
+        with self.assertRaises(ValueError):
+            manager.wake_peer("pc")
+
+    def test_keepalive_in_profiles_and_server(self):
+        self.assertEqual(self.config.wg_persistent_keepalive, 10)
+        env = self.config.db_path.parent / ".env"
+        env.write_text("WG_PERSISTENT_KEEPALIVE=25\n", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True):
+            self.config = load_config(env)
+        manager, peer = self.seed()
+        profile = manager.export_peer_text("laptop")
+        self.assertIn("\nPersistentKeepalive = 25\n", profile.split("[Peer]")[1])
+        name, encoded, activate = manager.export_peer_mod_base64("laptop").split("@")
+        self.assertEqual((name, activate), ("laptop", "true"))
+        self.assertIn(b"PersistentKeepalive = 25", base64.b64decode(encoded))
+        with patch("time.monotonic", return_value=124):
+            self.assertTrue(manager.health({("wg0", peer["public_key"]): 100})[0]["estado"])
+            self.assertFalse(manager.health({("wg0", peer["public_key"]): 99})[0]["estado"])
+        system = WireGuardSystem(self.config)
+        with patch.object(system, "_run") as run:
+            system.set_peer("wg0", peer["public_key"], peer["ip"])
+            self.assertEqual(run.call_args_list[0].args[0][-2:], ["persistent-keepalive", "25"])
+
+    def test_health_only_counts_recent_received_bytes(self):
+        manager, peer = self.seed()
+        system = WireGuardSystem(self.config)
+        offline = [{"ip": peer["ip"], "estado": False}]
+        with patch.object(system, "_run") as run, patch("time.monotonic") as clock:
+            clock.return_value = 100
+            run.return_value.stdout = f"wg0 {peer['public_key']} 100 0\n"
+            rx, seen = system.sample_activity({}, {})
+            self.assertEqual(manager.health(seen), offline)
+            run.return_value.stdout = f"wg0 {peer['public_key']} 100 32\n"
+            rx, seen = system.sample_activity(rx, seen)
+            self.assertEqual(manager.health(seen), offline)
+            run.return_value.stdout = f"wg0 {peer['public_key']} 132 32\n"
+            rx, seen = system.sample_activity(rx, seen)
+            clock.return_value = 109.99
+            rx, seen = system.sample_activity(rx, seen)
+            self.assertEqual(manager.health(seen), [{"ip": peer["ip"], "estado": True}])
+            clock.return_value = 110
+            self.assertEqual(manager.health(seen), offline)
+            run.return_value.stdout = ""
+            self.assertEqual(system.sample_activity(rx, seen), ({}, {}))
+
     def test_edit_peer_accepts_full_address_in_subnet(self):
         manager, peer = self.seed()
         result = manager.update_peer("laptop", ip="10.0.1.25", localip="192.168.1.26")

@@ -66,6 +66,7 @@ def require_trusted(path):
         raise ValueError(f"{path} debe pertenecer a root y no admitir cambios de otros usuarios")
 
 try:
+    from qrcode.image.svg import SvgPathImage
     root = Path(sys.argv[1])
     for path in (root, *root.parents):
         require_trusted(path)
@@ -114,7 +115,7 @@ After=network-online.target
 [Service]
 Type=exec
 User=root
-ExecStart=:/usr/bin/python3 -Es "${UNIT_SCRIPT_PATH}" --server
+ExecStart=:/usr/bin/python3 -Es "${UNIT_SCRIPT_PATH}"
 Restart=on-failure
 RestartSec=5
 KillMode=mixed

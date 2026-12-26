@@ -13,14 +13,15 @@ import time
 from html import escape
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
-from threading import Event, Lock, RLock, current_thread, main_thread
+from threading import Event, Lock, RLock, Thread, current_thread, main_thread
 from typing import Any, Callable, Optional, Union
 from urllib.parse import parse_qs, urlparse
 
 from config import AppConfig
 from storage import StorageError
-from wireguard import WireGuardError
+from wireguard import WireGuardError, WireGuardSystem
 
 
 COOKIE_NAME = "wgadmin_session"
@@ -31,7 +32,7 @@ LOGGER = logging.getLogger("wireguard-keymanager.web")
 
 # Servidor HTTP, sesiones y rutas de la API
 
-def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Callable[[str], str], config: AppConfig, port: Optional[int] = None) -> None:
+def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Callable[[str], str], config: AppConfig) -> None:
     """Inicia el servidor HTTP; las operaciones del gestor se serializan."""
     if config.web_admin_password == "cambia-esta-contrasena":
         raise ValueError("WEB_ADMIN_PASSWORD no puede ser el placeholder")
@@ -51,7 +52,24 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
     write_lock = Lock()
     ping_lock = Lock()
     closing = Event()
-    listen_port = int(port if port is not None else config.web_port)
+    listen_port = config.web_port
+    last_seen = None
+
+    def monitor_peers():
+        nonlocal last_seen
+        system = WireGuardSystem(config)
+        counters = {}
+        failed = False
+        while not closing.is_set():
+            try:
+                counters, last_seen = system.sample_activity(counters, last_seen or {})
+                failed = False
+            except (WireGuardError, ValueError) as exc:
+                if not failed:
+                    LOGGER.error("Error al consultar WireGuard: %s", exc)
+                failed = True
+                counters, last_seen = {}, None
+            closing.wait(1)
 
     class Handler(BaseHTTPRequestHandler):
         """Atiende las solicitudes HTTP del panel web y de la API."""
@@ -94,19 +112,7 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                         sessions.pop(token, None)
                 self._redirect("/", {"Set-Cookie": self._clear_cookie()})
                 return
-            if path == "/health":
-                try:
-                    with manager_lock:
-                        manager = manager_factory()
-                    payload = manager.health()
-                    code = 200 if payload.get("status") == "ok" else 503
-                    self._json(code, payload)
-                except Exception:
-                    LOGGER.exception("Health check fallido")
-                    self._json(503, {"status": "error", "error": "Servicio no disponible"})
-                return
-
-            if path.startswith("/api/"):
+            if path == "/health" or path.startswith("/api/"):
                 if not self._ensure_auth():
                     return
                 if path == "/api/ping":
@@ -152,6 +158,13 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
             """Resuelve una consulta GET de la API."""
             try:
                 manager = manager_factory()
+                if path == "/health":
+                    snapshot = last_seen
+                    if snapshot is None:
+                        self._json(503, {"error": "Estado de WireGuard no disponible"})
+                    else:
+                        self._json(200, manager.health(snapshot))
+                    return
                 if path == "/api/subnets":
                     self._json(200, manager.list_subnets())
                     return
@@ -166,6 +179,18 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                 if path == "/api/export/text":
                     name = self._query_param(query, "name")
                     self._text(200, manager.export_peer_text(name))
+                    return
+                if path == "/api/export/qr":
+                    import qrcode
+                    from qrcode.image.svg import SvgPathImage
+
+                    text = manager.export_peer_text(self._query_param(query, "name"))
+                    image = BytesIO()
+                    try:
+                        qrcode.make(text, image_factory=SvgPathImage).save(image)
+                    except (qrcode.exceptions.DataOverflowError, ValueError) as exc:
+                        raise ValueError("El perfil es demasiado grande para un QR. Descarga el archivo.") from exc
+                    self._send(200, image.getvalue(), "image/svg+xml")
                     return
                 if path == "/api/export/file":
                     name = self._query_param(query, "name")
@@ -232,16 +257,16 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                     self._json(200, {"status": "ok"})
                     return
                 if path == "/api/peers/create":
-                    result = manager.create_peer(data.get("name", ""), data.get("subnet_id", ""), data.get("ip") or None, data.get("localip") or None)
+                    result = manager.create_peer(data.get("name", ""), data.get("subnet_id", ""), data.get("ip") or None, data.get("localip") or None, data.get("mac"))
                     self._json(201, result)
                     return
                 if path == "/api/peers/delete":
                     manager.delete_peer(data.get("name", ""))
                     self._json(200, {"status": "ok"})
                     return
-                if path == "/api/peers/move":
-                    result = manager.move_peer(data.get("name", ""), data.get("subnet_id") or None, data.get("ip") or None)
-                    self._json(200, result)
+                if path == "/api/peers/wake":
+                    manager.wake_peer(data.get("name", ""))
+                    self._json(200, {"status": "ok"})
                     return
                 if path == "/api/peers/update":
                     result = manager.update_peer(
@@ -250,6 +275,7 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                         subnet_id=data.get("subnet_id"),
                         ip=data.get("ip"),
                         localip=data.get("localip"),
+                        mac=data.get("mac"),
                     )
                     self._json(200, result)
                     return
@@ -479,6 +505,10 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
                 "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
             )
 
+        def log_request(self, code="-", size="-"):
+            if getattr(self, "path", "") != "/health" or code != 200:
+                super().log_request(code, size)
+
         def log_message(self, format_string: str, *args: Any) -> None:
             """Registra un mensaje de acceso HTTP."""
             LOGGER.info("%s - %s", self.address_string(), format_string % args)
@@ -499,6 +529,7 @@ def run_web_server(manager_factory: Callable[[], Any], safe_filename_func: Calla
 
     previous_sigterm = signal.signal(signal.SIGTERM, stop_server) if current_thread() is main_thread() else None
     try:
+        Thread(target=monitor_peers, daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         LOGGER.info("Servidor detenido")

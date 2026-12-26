@@ -127,6 +127,7 @@ class AppConfig:
     wg_config_dir: Path
     wg_interface_prefix: str
     wg_base_port: int
+    wg_persistent_keepalive: int
     default_endpoint_host: str
     default_dns: str
     command_timeout: float
@@ -169,6 +170,7 @@ def load_config(env_path: Optional[Path] = None) -> AppConfig:
         wg_config_dir=wg_config_dir,
         wg_interface_prefix=interface_prefix,
         wg_base_port=base_port,
+        wg_persistent_keepalive=_env_int("WG_PERSISTENT_KEEPALIVE", 10, 1, 65535),
         default_endpoint_host=endpoint_host,
         default_dns=default_dns,
         command_timeout=_env_float("COMMAND_TIMEOUT", 15.0, 0.1),

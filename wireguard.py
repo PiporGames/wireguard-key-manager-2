@@ -7,12 +7,12 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from ipaddress import ip_network
 from pathlib import Path
 from typing import Optional
 
 from config import AppConfig
-
 
 # Errores y adaptador de comandos del sistema
 
@@ -292,7 +292,7 @@ class WireGuardSystem:
 
     def set_peer(self, interface: str, public_key: str, ip: str) -> None:
         """Configura y guarda un peer."""
-        self._run(["wg", "set", interface, "peer", public_key, "allowed-ips", f"{ip}/32"])
+        self._run(["wg", "set", interface, "peer", public_key, "allowed-ips", f"{ip}/32", "persistent-keepalive", str(self.config.wg_persistent_keepalive)])
         self.save_interface(interface)
 
     def remove_peer(self, interface: str, public_key: str) -> None:
@@ -305,6 +305,21 @@ class WireGuardSystem:
         self._run(["wg-quick", "save", interface])
 
     # Diagnostico
+
+    def sample_activity(self, previous: dict, last_seen: dict) -> tuple[dict, dict]:
+        # shortcut: wg no fecha los keepalives; para precision subsegundo se necesita telemetria del kernel.
+        output = self._run(["wg", "show", "all", "transfer"]).stdout
+        now = time.monotonic()
+        counters, seen = {}, {}
+        for line in output.splitlines():
+            interface, public_key, rx, _ = line.split()
+            key = interface, public_key
+            counters[key] = int(rx)
+            if counters[key] > previous.get(key, counters[key]):
+                seen[key] = now
+            elif counters[key] == previous.get(key) and key in last_seen:
+                seen[key] = last_seen[key]
+        return counters, seen
 
     def ping_ip(self, ip: str) -> float:
         """Mide la latencia de una IP o devuelve un valor negativo."""

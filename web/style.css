@@ -536,6 +536,13 @@ textarea:focus-visible {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
 }
 
+#qr-image {
+  display: block;
+  width: min(100%, 55vh);
+  margin: 1rem auto;
+  background: white;
+}
+
 .status-dot {
   display: inline-block;
   width: 7px;
@@ -802,6 +809,10 @@ input:disabled {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+}
+
+.row-actions [data-peer-action="wake"] {
+  grid-column: span 2;
 }
 
 .row-actions .button {

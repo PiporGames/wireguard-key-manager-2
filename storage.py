@@ -17,6 +17,7 @@ from config import validate_endpoint_host
 
 
 CURRENT_VERSION = 2
+MAC = re.compile(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
 
 
 # Errores y estructura base de la persistencia
@@ -41,6 +42,8 @@ class JsonStorage:
 
     def initialize(self) -> None:
         """Crea una base vacia solo si todavia no existe."""
+        if self.pending_path.exists():
+            raise StorageError(f"Revise la operacion pendiente en {self.pending_path}")
         self.save(empty_database(), create=True)
 
     def load(self) -> dict[str, Any]:
@@ -287,6 +290,8 @@ def validate_database(data: dict[str, Any]) -> None:
             raise StorageError(f"La IP de {peer['name']} esta reservada")
         if str(peer_ip) in used_ips:
             raise StorageError(f"IP de peer duplicada: {peer_ip}")
+        if "mac" in peer and (not isinstance(peer["mac"], str) or not MAC.fullmatch(peer["mac"])):
+            raise StorageError(f"MAC invalida en {peer['name']}")
         if "localip" in peer:
             if not isinstance(peer["localip"], str) or not peer["localip"]:
                 raise StorageError(f"localip invalida en {peer['name']}")
