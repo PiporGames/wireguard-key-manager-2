@@ -461,7 +461,7 @@ class WireGuardKeyManager:
 
     def health(self, last_seen: dict) -> list[dict[str, Any]]:
         interfaces = {s["id"]: s["interface"] for s in self.data["subnets"]}
-        cutoff = time.monotonic() - self.config.wg_persistent_keepalive
+        cutoff = time.monotonic() - self.config.wg_health_timeout
         result = []
         for peer in self.data["keys"]:
             key = interfaces[peer["subnet_id"]], peer["public_key"]

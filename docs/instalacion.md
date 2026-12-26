@@ -57,7 +57,8 @@ Se da prioridad a las variables del entorno del proceso sobre las de `.env`. Los
 | `KEYS_DB_FILE` | `keys_database.json` | Ruta de la base JSON. Las rutas relativas parten del directorio del proyecto. |
 | `WG_INTERFACE_PREFIX` | `wg` | Prefijo de las interfaces que se creen. |
 | `WG_BASE_PORT` | `51820` | Puerto inicial. Se le suma el índice de la interfaz. |
-| `WG_PERSISTENT_KEEPALIVE` | `10` | Intervalo de keepalive y umbral de actividad de `/health`, en segundos (1 a 65535). |
+| `WG_PERSISTENT_KEEPALIVE` | `5` | Intervalo de keepalive de WireGuard, en segundos (1 a 65535). |
+| `WG_HEALTH_TIMEOUT` | `11` | Tiempo sin recibir datos antes de que `/health` marque el peer como inactivo, en segundos (1 a 65535). |
 | `WG_DEFAULT_ENDPOINT_HOST` | `vpn.example.com` | Dominio o dirección IPv4 que se propone para las subredes nuevas. |
 | `WG_DEFAULT_DNS` | vacío | Dirección IPv4 de DNS que se propone. Si se deja vacío, se usa la IP del servidor de la subred. |
 | `COMMAND_TIMEOUT` | `15` | Tiempo límite de los comandos del sistema, en segundos. |

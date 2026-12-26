@@ -46,6 +46,6 @@ sudo wg show
 
 ## Interpretar el indicador de actividad
 
-El gestor consulta `wg show all transfer` aproximadamente cada segundo. El punto verde indica que se detectó un aumento de los bytes recibidos hace menos de `WG_PERSISTENT_KEEPALIVE` segundos, por lo que `/health` devuelve `estado: true` para ese peer.
+El gestor consulta `wg show all transfer` aproximadamente cada segundo. El punto verde y `estado: true` en `/health` indican que los bytes recibidos aumentaron hace menos de `WG_HEALTH_TIMEOUT` segundos. En este sentido, el umbral predeterminado de 11 segundos deja margen respecto al intervalo de keepalive de 5 segundos.
 
 El punto gris indica que no se ha detectado actividad reciente, no que el peer esté necesariamente desconectado. Se cuentan también los keepalives, por lo que un retraso o la falta de una segunda muestra tras el arranque pueden dar un punto gris temporal. Además, `/health` devuelve `503` si no se puede leer la base JSON o no hay datos disponibles de WireGuard.

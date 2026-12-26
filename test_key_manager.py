@@ -92,9 +92,9 @@ class KeyManagerTests(unittest.TestCase):
             manager.wake_peer("pc")
 
     def test_keepalive_in_profiles_and_server(self):
-        self.assertEqual(self.config.wg_persistent_keepalive, 10)
+        self.assertEqual(self.config.wg_persistent_keepalive, 5)
         env = self.config.db_path.parent / ".env"
-        env.write_text("WG_PERSISTENT_KEEPALIVE=25\n", encoding="utf-8")
+        env.write_text("WG_PERSISTENT_KEEPALIVE=25\nWG_HEALTH_TIMEOUT=31\n", encoding="utf-8")
         with patch.dict(os.environ, {}, clear=True):
             self.config = load_config(env)
         manager, peer = self.seed()
@@ -103,9 +103,9 @@ class KeyManagerTests(unittest.TestCase):
         name, encoded, activate = manager.export_peer_mod_base64("laptop").split("@")
         self.assertEqual((name, activate), ("laptop", "true"))
         self.assertIn(b"PersistentKeepalive = 25", base64.b64decode(encoded))
-        with patch("time.monotonic", return_value=124):
-            self.assertTrue(manager.health({("wg0", peer["public_key"]): 100})[0]["estado"])
-            self.assertFalse(manager.health({("wg0", peer["public_key"]): 99})[0]["estado"])
+        with patch("time.monotonic", return_value=131):
+            self.assertTrue(manager.health({("wg0", peer["public_key"]): 101})[0]["estado"])
+            self.assertFalse(manager.health({("wg0", peer["public_key"]): 100})[0]["estado"])
         system = WireGuardSystem(self.config)
         with patch.object(system, "_run") as run:
             system.set_peer("wg0", peer["public_key"], peer["ip"])
@@ -125,10 +125,10 @@ class KeyManagerTests(unittest.TestCase):
             self.assertEqual(manager.health(seen), offline)
             run.return_value.stdout = f"wg0 {peer['public_key']} 132 32\n"
             rx, seen = system.sample_activity(rx, seen)
-            clock.return_value = 109.99
+            clock.return_value = 110.99
             rx, seen = system.sample_activity(rx, seen)
             self.assertEqual(manager.health(seen), [{"ip": peer["ip"], "estado": True}])
-            clock.return_value = 110
+            clock.return_value = 111
             self.assertEqual(manager.health(seen), offline)
             run.return_value.stdout = ""
             self.assertEqual(system.sample_activity(rx, seen), ({}, {}))
